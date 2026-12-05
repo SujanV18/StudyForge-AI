@@ -10,8 +10,11 @@ import StudyPage from "./components/StudyPage"
 import StudyHistory from "./components/StudyHistory"
 import StudyNotesPage from "./components/StudyNotesPage"
 import QuizReviewPanel from "./components/QuizReviewPanel"
+import GenerationJobStatus from "./components/GenerationJobStatus"
+import TeacherReviewPage from "./components/TeacherReviewPage"
+import GenerationJobList from "./components/GenerationJobList"
 import Header from "./components/Header"
-import { listDocuments, listQuizzes, getTestSetQuestions, getTestSet, createStudyChat } from "./api"
+import { listDocuments, listQuizzes, listGenerationJobs, getTestSetQuestions, getTestSet, createStudyChat } from "./api"
 
 const STAGES = {
   LIBRARY:        "library",
@@ -24,6 +27,8 @@ const STAGES = {
   STUDY_HISTORY:  "study_history",
   STUDY_NOTES:    "study_notes",
   QUIZ_REVIEW:    "quiz_review",
+  GENERATION_JOB: "generation_job",
+  TEACHER_REVIEW: "teacher_review",
 }
 
 export default function App() {
@@ -40,6 +45,8 @@ export default function App() {
   const [testSetDetail, setTestSetDetail] = useState(null)
   const [studyError, setStudyError] = useState(null)
   const [currentChatId, setCurrentChatId] = useState(null)
+  const [generationJobId, setGenerationJobId] = useState(null)
+  const [generationJobs, setGenerationJobs] = useState([])
 
   async function refreshDocs() {
     try {
@@ -65,9 +72,19 @@ export default function App() {
     }
   }
 
+  async function refreshGenerationJobs() {
+    try {
+      const data = await listGenerationJobs()
+      setGenerationJobs(data.jobs || [])
+    } catch {
+      setGenerationJobs([])
+    }
+  }
+
   useEffect(() => {
     refreshDocs()
     refreshQuizzes()
+    refreshGenerationJobs()
   }, [])
 
   function handleUploadComplete(results) {
@@ -92,10 +109,8 @@ export default function App() {
   }
 
   function handleQuestionsReady(result) {
-    setTestSetId(result.test_set_id)
-    setQuestions(result.questions || [])
-    setReviewReport(result)
-    setStage(STAGES.QUIZ_REVIEW)
+    setGenerationJobId(result.id)
+    setStage(STAGES.GENERATION_JOB)
   }
 
   function handleGradingComplete(result) {
@@ -111,8 +126,10 @@ export default function App() {
     setGradingResult(null)
     setTestSetDetail(null)
     setReviewReport(null)
+    setGenerationJobId(null)
     refreshDocs()
     refreshQuizzes()
+    refreshGenerationJobs()
   }
 
   async function handleRetake(tsId) {
@@ -246,6 +263,14 @@ export default function App() {
                 </h2>
                 <div style={{ display: "flex", gap: 8 }}>
                   <button
+                    onClick={() => setStage(STAGES.TEACHER_REVIEW)}
+                    style={btnStyle}
+                    onMouseEnter={e => e.target.style.opacity = "0.85"}
+                    onMouseLeave={e => e.target.style.opacity = "1"}
+                  >
+                    Teacher Review
+                  </button>
+                  <button
                     onClick={async () => {
                       setStudyError(null)
                       if (selectedDocIds.size === 0) {
@@ -345,6 +370,13 @@ export default function App() {
           </div>
         )}
 
+        {stage === STAGES.LIBRARY && (
+          <GenerationJobList
+            jobs={generationJobs}
+            onOpen={jobId => { setGenerationJobId(jobId); setStage(STAGES.GENERATION_JOB) }}
+          />
+        )}
+
         {stage === STAGES.UPLOAD && (
           <UploadPanel
             onComplete={handleUploadComplete}
@@ -405,7 +437,19 @@ export default function App() {
         )}
 
         {stage === STAGES.STUDY_NOTES && (
-          <StudyNotesPage documents={documents} onBack={handleBackToLibrary} />
+          <StudyNotesPage documents={documents} onBack={handleBackToLibrary} onTeacherReview={() => setStage(STAGES.TEACHER_REVIEW)} />
+        )}
+
+        {stage === STAGES.GENERATION_JOB && generationJobId && (
+          <GenerationJobStatus
+            jobId={generationJobId}
+            onBack={handleBackToLibrary}
+            onOpenTeacher={() => setStage(STAGES.TEACHER_REVIEW)}
+          />
+        )}
+
+        {stage === STAGES.TEACHER_REVIEW && (
+          <TeacherReviewPage onBack={handleBackToLibrary} />
         )}
       </main>
 

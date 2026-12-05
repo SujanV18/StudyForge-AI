@@ -334,15 +334,17 @@ def _resolve_counts(n: int, mix: dict) -> dict:
     return counts
 
 
-def _sanitise_for_frontend(questions: list[dict]) -> list[dict]:
-    return [
-        {
+def _sanitise_for_frontend(questions: list[dict], include_answers: bool = False) -> list[dict]:
+    result = []
+    for q in questions:
+        item = {
             "question_id": q["question_id"],
             "question_type": q["question_type"],
             "question": q["question"],
             "options": q["options"],
             "review_status": q.get("review_status", "unverified"),
             "review_result": q.get("review_result"),
+            "revision_history": q.get("revision_history", []),
             "source_chunks": [
                 {
                     "chunk_id": chunk["chunk_id"],
@@ -353,8 +355,10 @@ def _sanitise_for_frontend(questions: list[dict]) -> list[dict]:
                 for chunk in q.get("source_chunks", [])
             ],
         }
-        for q in questions
-    ]
+        if include_answers:
+            item["correct_answers"] = q.get("correct_answers", [q.get("correct_answer")])
+        result.append(item)
+    return result
 
 
 # ── Question generation ───────────────────────────────────────────────────────
@@ -410,6 +414,7 @@ async def _create_and_review_one(question_type: str, source_chunks: list[dict], 
     ) for chunk in source_chunks]
     limit = review_retry_limit()
     last_review = None
+    review_history = []
 
     for revision_index in range(limit + 1):
         last_review = await review_question_via_a2a(AccuracyReviewInput(
@@ -418,9 +423,19 @@ async def _create_and_review_one(question_type: str, source_chunks: list[dict], 
             correct_answers=question["correct_answers"],
             evidence=evidence,
         ))
+        review_history.append({
+            "attempt": revision_index + 1,
+            "question": question["question"],
+            "options": question["options"],
+            "correct_answers": question["correct_answers"],
+            "verdict": last_review.verdict,
+            "reason": last_review.reason,
+            "evidence_refs": last_review.evidence_refs,
+        })
         if last_review.verdict == "supported":
             question["review_status"] = "supported"
             question["review_result"] = last_review.model_dump()
+            question["revision_history"] = review_history
             source_by_id = {chunk["chunk_id"]: chunk for chunk in source_chunks}
             cited_ids = list(dict.fromkeys([
                 *(chunk["chunk_id"] for chunk in question["source_chunks"]),
@@ -443,15 +458,24 @@ async def _create_and_review_one(question_type: str, source_chunks: list[dict], 
         "review_status": "rejected",
         "reason": last_review.reason if last_review else "Question did not pass source review.",
         "revision_limit": limit,
+        "revision_history": review_history,
     }
 
 
 # ── Public entry point ────────────────────────────────────────────────────────
 
-async def generate(document_ids: list[str], n_questions: int, mix: dict) -> tuple[str | None, list[dict], list[dict]]:
+async def generate(
+    document_ids: list[str],
+    n_questions: int,
+    mix: dict,
+    *,
+    persist: bool = False,
+    include_answers: bool = False,
+) -> tuple[str | None, list[dict], list[dict]]:
     """
     Generate a quiz for the given document(s).
-    Reads chunks from SQLite, writes test_set + questions to SQLite.
+    Reads chunks from SQLite and generates only Accuracy Reviewer-approved questions.
+    Persistence is opt-in and is used only by an approved-draft finalizer.
     Returns (test_set_id, accepted_questions, rejected_questions). Rejected questions
     are returned for inspection and are never inserted into usable test sets.
 
@@ -459,10 +483,7 @@ async def generate(document_ids: list[str], n_questions: int, mix: dict) -> tupl
     """
     import uuid
     from datetime import datetime, timezone
-    from database import (
-        get_db, get_chunks_for_document, get_document,
-        insert_test_set, insert_questions, get_or_create_quiz,
-    )
+    from database import get_db, get_chunks_for_document, get_document
 
     # ── Load and label chunks from all documents ──────────────────────────────
     async with get_db() as db:
@@ -530,17 +551,35 @@ async def generate(document_ids: list[str], n_questions: int, mix: dict) -> tupl
 
     # ── Persist only reviewer-supported questions ────────────────────────────
     test_set_id = None
-    if questions:
+    if persist and questions:
         async with get_db() as db:
-            quiz = await get_or_create_quiz(db, document_ids, doc_names)
-            test_set_id = str(uuid.uuid4())
-            created_at = datetime.now(timezone.utc).isoformat()
-            accepted_counts = {key: 0 for key in counts}
-            for question in questions:
-                accepted_counts[question["question_type"]] += 1
-            accepted_mix = {key: value / len(questions) for key, value in accepted_counts.items()}
-            await insert_test_set(db, test_set_id, document_ids, quiz["id"], created_at, len(questions), accepted_mix)
-            await insert_questions(db, test_set_id, questions)
+            test_set_id = await persist_generated_quiz(db, document_ids, questions, counts)
             await db.commit()
 
-    return test_set_id, _sanitise_for_frontend(questions), rejected_questions
+    return test_set_id, _sanitise_for_frontend(questions, include_answers), rejected_questions
+
+
+async def persist_generated_quiz(db, document_ids: list[str], questions: list[dict], counts: dict, test_set_id: str | None = None, created_at: str | None = None) -> str | None:
+    """Publish a reviewed quiz into student-facing tables; call only from finalization."""
+    if not questions:
+        return None
+    import uuid
+    from datetime import datetime, timezone
+    from database import get_document, get_or_create_quiz, insert_questions, insert_test_set
+
+    doc_names = {}
+    for doc_id in document_ids:
+        doc = await get_document(db, doc_id)
+        if not doc:
+            raise ValueError(f"Document {doc_id} was not found during finalization")
+        doc_names[doc_id] = doc["filename"]
+    quiz = await get_or_create_quiz(db, document_ids, doc_names)
+    test_set_id = test_set_id or str(uuid.uuid4())
+    created_at = created_at or datetime.now(timezone.utc).isoformat()
+    accepted_counts = {key: 0 for key in counts}
+    for question in questions:
+        accepted_counts[question["question_type"]] += 1
+    accepted_mix = {key: value / len(questions) for key, value in accepted_counts.items()}
+    await insert_test_set(db, test_set_id, document_ids, quiz["id"], created_at, len(questions), accepted_mix)
+    await insert_questions(db, test_set_id, questions)
+    return test_set_id

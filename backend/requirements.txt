@@ -9,6 +9,8 @@ pydantic-settings
 python-dotenv
 aiosqlite
 a2a-sdk[http-server]>=1.0,<2
+argon2-cffi>=23.1,<26
+itsdangerous>=2.2,<3
 rank-bm25
 torch==2.5.1+cpu ; sys_platform != "win32"
 torch==2.5.1 ; sys_platform == "win32"

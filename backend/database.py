@@ -148,6 +148,59 @@ async def init_db() -> None:
             )
         """)
 
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS generation_jobs (
+                id TEXT PRIMARY KEY,
+                idempotency_key TEXT UNIQUE,
+                document_ids TEXT NOT NULL,
+                request_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                current_draft_id TEXT
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS generation_drafts (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL REFERENCES generation_jobs(id),
+                version INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                output_json TEXT NOT NULL,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(job_id, version)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS draft_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                draft_id TEXT NOT NULL REFERENCES generation_drafts(id),
+                version INTEGER NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                comment TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS finalized_outputs (
+                draft_id TEXT PRIMARY KEY REFERENCES generation_drafts(id),
+                artifact_json TEXT NOT NULL,
+                finalized_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_generation_jobs_created ON generation_jobs(created_at DESC)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_generation_drafts_status ON generation_drafts(status, created_at DESC)")
+        draft_columns = await (await db.execute("PRAGMA table_info(generation_drafts)")).fetchall()
+        if "error" not in {row[1] for row in draft_columns}:
+            await db.execute("ALTER TABLE generation_drafts ADD COLUMN error TEXT")
+
         # Idempotent migration for databases created before question review.
         question_columns = await (await db.execute("PRAGMA table_info(questions)")).fetchall()
         existing_question_columns = {row[1] for row in question_columns}
@@ -348,6 +401,147 @@ async def get_study_note(db, note_id: str) -> dict | None:
 async def delete_study_note(db, note_id: str) -> bool:
     cursor = await db.execute("DELETE FROM study_notes WHERE id = ?", (note_id,))
     return cursor.rowcount > 0
+
+
+# ── Generation orchestration and teacher drafts ──────────────────────────────
+
+def _job_from_row(row) -> dict | None:
+    if not row:
+        return None
+    item = dict(row)
+    item["document_ids"] = json.loads(item["document_ids"])
+    item["request"] = json.loads(item.pop("request_json"))
+    return item
+
+
+async def create_generation_job(db, job_id: str, document_ids: list[str], request: dict, now: str, idempotency_key: str | None = None) -> tuple[dict, bool]:
+    request_json = json.dumps(request, sort_keys=True)
+    if idempotency_key:
+        cursor = await db.execute("SELECT * FROM generation_jobs WHERE idempotency_key = ?", (idempotency_key,))
+        existing = await cursor.fetchone()
+        if existing:
+            result = _job_from_row(existing)
+            if result["document_ids"] != document_ids or result["request"] != request:
+                raise ValueError("Idempotency-Key was already used with a different generation request")
+            return result, False
+    await db.execute(
+        """INSERT INTO generation_jobs
+           (id, idempotency_key, document_ids, request_json, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'queued', ?, ?)""",
+        (job_id, idempotency_key, json.dumps(document_ids), request_json, now, now),
+    )
+    cursor = await db.execute("SELECT * FROM generation_jobs WHERE id = ?", (job_id,))
+    return _job_from_row(await cursor.fetchone()), True
+
+
+async def get_generation_job(db, job_id: str) -> dict | None:
+    cursor = await db.execute("SELECT * FROM generation_jobs WHERE id = ?", (job_id,))
+    return _job_from_row(await cursor.fetchone())
+
+
+async def list_generation_jobs(db, limit: int = 30) -> list[dict]:
+    cursor = await db.execute(
+        "SELECT * FROM generation_jobs ORDER BY created_at DESC LIMIT ?",
+        (max(1, min(limit, 100)),),
+    )
+    return [_job_from_row(row) for row in await cursor.fetchall()]
+
+
+async def claim_generation_job(db, job_id: str, now: str) -> bool:
+    cursor = await db.execute(
+        """UPDATE generation_jobs SET status = 'running', attempt_count = attempt_count + 1,
+                  error = NULL, started_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'queued'""",
+        (now, now, job_id),
+    )
+    await db.commit()
+    return cursor.rowcount == 1
+
+
+async def set_generation_job_status(db, job_id: str, status: str, now: str, error: str | None = None, expected_attempt_count: int | None = None) -> None:
+    sql = "UPDATE generation_jobs SET status = ?, error = ?, updated_at = ? WHERE id = ?"
+    params = [status, error, now, job_id]
+    if expected_attempt_count is not None:
+        sql += " AND attempt_count = ?"
+        params.append(expected_attempt_count)
+    await db.execute(sql, params)
+
+
+async def retry_generation_job_row(db, job_id: str, now: str) -> bool:
+    cursor = await db.execute(
+        """UPDATE generation_jobs SET status = 'queued', error = NULL, completed_at = NULL,
+                  updated_at = ? WHERE id = ? AND status = 'failed'""",
+        (now, job_id),
+    )
+    return cursor.rowcount == 1
+
+
+async def save_generation_draft(db, draft_id: str, job_id: str, output: dict, now: str, expected_attempt_count: int) -> dict:
+    cursor = await db.execute("SELECT status, attempt_count FROM generation_jobs WHERE id = ?", (job_id,))
+    job = await cursor.fetchone()
+    if not job or job["status"] != "running" or job["attempt_count"] != expected_attempt_count:
+        raise RuntimeError("This generation attempt was superseded; its output was discarded.")
+    cursor = await db.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM generation_drafts WHERE job_id = ?", (job_id,))
+    version = (await cursor.fetchone())[0]
+    await db.execute(
+        """INSERT INTO generation_drafts (id, job_id, version, status, output_json, created_at, updated_at)
+           VALUES (?, ?, ?, 'awaiting_teacher_review', ?, ?, ?)""",
+        (draft_id, job_id, version, json.dumps(output), now, now),
+    )
+    updated = await db.execute(
+        """UPDATE generation_jobs SET status = 'awaiting_teacher_review', current_draft_id = ?,
+                  error = NULL, completed_at = ?, updated_at = ? WHERE id = ? AND status = 'running' AND attempt_count = ?""",
+        (draft_id, now, now, job_id, expected_attempt_count),
+    )
+    if updated.rowcount != 1:
+        raise RuntimeError("This generation attempt was superseded; its output was discarded.")
+    await add_draft_event(db, draft_id, version, "system", "draft_created", "", now)
+    return {"id": draft_id, "job_id": job_id, "version": version, "status": "awaiting_teacher_review", "output": output}
+
+
+async def get_generation_draft(db, draft_id: str) -> dict | None:
+    cursor = await db.execute("SELECT * FROM generation_drafts WHERE id = ?", (draft_id,))
+    row = await cursor.fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    result["output"] = json.loads(result.pop("output_json"))
+    job_cursor = await db.execute("SELECT status, error FROM generation_jobs WHERE id = ?", (result["job_id"],))
+    job_row = await job_cursor.fetchone()
+    result["job_status"] = job_row["status"] if job_row else "unknown"
+    result["job_error"] = job_row["error"] if job_row else None
+    events_cursor = await db.execute(
+        """SELECT e.actor, e.action, e.comment, e.version, e.created_at, e.draft_id
+           FROM draft_events e JOIN generation_drafts d ON d.id = e.draft_id
+           WHERE d.job_id = ? ORDER BY e.id""",
+        (result["job_id"],),
+    )
+    result["history"] = [dict(event) for event in await events_cursor.fetchall()]
+    return result
+
+
+async def list_review_queue(db) -> list[dict]:
+    cursor = await db.execute(
+        """SELECT d.id, d.job_id, d.version, d.status, d.error, d.created_at, d.updated_at,
+                  j.document_ids, j.request_json, j.status as job_status, j.error as job_error
+           FROM generation_drafts d JOIN generation_jobs j ON j.id = d.job_id
+           WHERE d.status IN ('awaiting_teacher_review', 'approved', 'finalizing', 'changes_requested', 'rejected')
+           ORDER BY d.created_at DESC"""
+    )
+    items = []
+    for row in await cursor.fetchall():
+        item = dict(row)
+        item["document_ids"] = json.loads(item.pop("document_ids"))
+        item["request"] = json.loads(item.pop("request_json"))
+        items.append(item)
+    return items
+
+
+async def add_draft_event(db, draft_id: str, version: int, actor: str, action: str, comment: str, now: str) -> None:
+    await db.execute(
+        "INSERT INTO draft_events (draft_id, version, actor, action, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (draft_id, version, actor, action, comment, now),
+    )
 
 
 # ── Attempt helpers ───────────────────────────────────────────────────────────

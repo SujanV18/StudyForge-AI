@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { deleteStudyNotes, generateStudyNotes, getDocumentFileUrl, getStudyNotes, listStudyNotes } from "../api"
+import GenerationJobStatus from "./GenerationJobStatus"
 
 const headingStyle = { fontFamily: "var(--serif)", fontSize: 20, fontWeight: 800, margin: "24px 0 10px" }
 const bodyStyle = { fontFamily: "var(--sans)", fontSize: 14, lineHeight: 1.6, color: "var(--ink-light)" }
@@ -23,12 +24,14 @@ function GroundedItem({ item, citations }) {
   return <li style={{ ...bodyStyle, marginBottom: 10 }}>{item.text}<br /><CitationLinks ids={item.source_chunk_ids} citations={citations} /></li>
 }
 
-export default function StudyNotesPage({ documents, onBack }) {
+export default function StudyNotesPage({ documents, onBack, onTeacherReview }) {
   const [selectedIds, setSelectedIds] = useState(new Set())
   const [notes, setNotes] = useState([])
   const [activeNote, setActiveNote] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
+  const [activeJobId, setActiveJobId] = useState(null)
+  const idempotencyKey = useRef(null)
 
   async function refreshNotes() {
     const result = await listStudyNotes()
@@ -56,10 +59,12 @@ export default function StudyNotesPage({ documents, onBack }) {
     setLoading(true)
     setError("")
     try {
-      const note = await generateStudyNotes([...selectedIds])
-      setActiveNote(note)
-      await refreshNotes()
+      if (!idempotencyKey.current) idempotencyKey.current = crypto.randomUUID()
+      const job = await generateStudyNotes([...selectedIds], idempotencyKey.current)
+      idempotencyKey.current = null
+      setActiveJobId(job.id)
     } catch (err) {
+      if (err.response?.status === 400 || err.response?.status === 422) idempotencyKey.current = null
       setError(err.response?.data?.detail || "Study notes could not be generated. Check that the model service is running and try again.")
     } finally {
       setLoading(false)
@@ -89,6 +94,12 @@ export default function StudyNotesPage({ documents, onBack }) {
     fontFamily: "var(--mono)", fontSize: 11, background: "var(--ink)", color: "white",
     border: "1px solid var(--ink)", padding: "9px 14px", cursor: "pointer", letterSpacing: "0.05em",
   }
+
+  if (activeJobId) return <GenerationJobStatus
+    jobId={activeJobId}
+    onBack={() => setActiveJobId(null)}
+    onOpenTeacher={onTeacherReview}
+  />
 
   return <div className="fade-in">
     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", borderBottom: "2px solid var(--ink)", paddingBottom: 18, marginBottom: 24 }}>

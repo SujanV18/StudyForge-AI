@@ -31,6 +31,19 @@ class Settings(BaseSettings):
     a2a_reviewer_api_key: str = ""
     a2a_reviewer_timeout_seconds: float = 45.0
 
+    # ── n8n orchestration and teacher review ────────────────────────────────
+    n8n_generation_webhook_url: str = ""
+    n8n_finalization_webhook_url: str = ""
+    n8n_webhook_token: str = ""
+    studyforge_service_token: str = ""
+    n8n_request_timeout_seconds: float = Field(default=12.0, ge=1, le=60)
+    generation_lease_seconds: int = Field(default=3600, ge=60, le=86400)
+    teacher_username: str = ""
+    teacher_password_hash: str = ""
+    teacher_session_secret: str = ""
+    teacher_session_hours: int = Field(default=8, ge=1, le=72)
+    teacher_cookie_secure: bool = False
+
     # ── Feature flags ─────────────────────────────────────────────────────
     enable_hyde: bool = False
     enable_rrf: bool = False

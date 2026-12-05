@@ -1,10 +1,10 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { generateQuiz } from "../api"
 
 const GENERATE_STAGES = [
-  "Retrieving relevant chunks",
-  "Generating questions",
-  "Finalising quiz",
+  "Sending generation job to n8n",
+  "Waiting for source-grounded generation",
+  "Preparing teacher-review draft",
 ]
 
 const TYPE_LABELS = {
@@ -24,6 +24,7 @@ export default function QuizConfig({ allDocuments, preSelectedIds, onComplete })
   const [error, setError] = useState(null)
   const [loadingStage, setLoadingStage] = useState(0)
   const [dots, setDots] = useState("")
+  const idempotencyKey = useRef(null)
 
   const mixTotal = Object.values(mix).reduce((a, b) => a + b, 0)
   const mixValid = mixTotal === nQuestions
@@ -100,12 +101,15 @@ export default function QuizConfig({ allDocuments, preSelectedIds, onComplete })
     setLoading(true)
     setError(null)
     try {
+      if (!idempotencyKey.current) idempotencyKey.current = crypto.randomUUID()
       const mixFractions = Object.fromEntries(
         Object.entries(mix).map(([k, v]) => [k, v / nQuestions])
       )
-      const result = await generateQuiz([...checkedIds], nQuestions, mixFractions)
+      const result = await generateQuiz([...checkedIds], nQuestions, mixFractions, idempotencyKey.current)
+      idempotencyKey.current = null
       onComplete(result)
     } catch (err) {
+      if (err.response?.status === 400 || err.response?.status === 422) idempotencyKey.current = null
       setError(err.response?.data?.detail || "Generation failed.")
       setLoading(false)
     }

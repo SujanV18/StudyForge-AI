@@ -63,12 +63,12 @@ The project was built with deliberate engineering rigour: retrieval was evaluate
 - Persistent study chat sessions stored in SQLite; resumable across page reloads
 - Markdown + syntax highlighting in chat responses (react-markdown, remark-gfm, react-syntax-highlighter, KaTeX for math)
 
-**StudyForge AI assignment phase 1**
+**StudyForge AI study material workflow**
 - Generate and save structured study notes from selected uploaded PDFs or text files. The Content Analyst processes every indexed chunk in bounded batches and supplements each batch with related RAG results.
 - Summary points, outline points, concepts, and definitions carry source chunk IDs. PDF citations link to the cited page.
 - Quiz generation uses the named Quiz Creator and sends every question to the separately addressable Accuracy Reviewer over A2A. Unsupported questions get up to two revisions by default; questions that still fail are rejected and excluded from saved quizzes.
 - Saved quiz questions retain source references and the Accuracy Reviewer verdict. Reviewer outages fail closed, so an unreviewed quiz is not created.
-- Phase 1 does not include n8n orchestration or teacher approval. Automated source review is not teacher approval or finalization.
+- Generated notes and quizzes pass through n8n and remain private drafts until a configured teacher approves and n8n confirms persistence.
 
 **Retrieval quality**
 - RRF (Reciprocal Rank Fusion) combining dense and BM25 retrieval
@@ -107,13 +107,17 @@ User Browser
 FastAPI (port 7860)
      ├── /static/*          → React SPA (built at Docker build time)
      ├── /upload            → Ingest pipeline
-     ├── /generate          → Quiz generation
+     ├── /generation-jobs   → Durable jobs and status
+     ├── /internal/*        → Authenticated n8n callbacks
+     ├── /teacher/*         → Teacher-only draft review
      ├── /grade             → Quiz grading
      ├── /study/chats/*     → Study session management (SSE streaming)
      └── /documents/*       → Document + test set queries
           │
-          ├── SQLite (quiz.db)       ← metadata, chunks, questions, attempts, study chats
+          ├── SQLite (quiz.db)       ← metadata, jobs, drafts, audit, finalized content
           └── ChromaDB (/data/chroma) ← embeddings + bbox metadata
+
+n8n (port 5678) ── authenticated webhooks ──► backend job and finalization endpoints
 ```
 
 In production, FastAPI serves the compiled React build directly — there is no separate frontend server. All API calls from the browser use relative paths (no CORS required). Persistent data (SQLite + ChromaDB + uploaded PDFs) lives at `/data`, mounted as a HuggingFace storage bucket.
@@ -129,8 +133,18 @@ Key routes:
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/upload` | Ingest one or more PDFs/text files; returns document IDs |
-| POST | `/generate` | Generate a quiz for given document IDs and question mix |
-| POST | `/notes/generate` | Generate and persist cited study notes for selected document IDs |
+| POST | `/generation-jobs` | Create an idempotent n8n generation job |
+| GET | `/generation-jobs` | List recent job status and errors |
+| GET | `/generation-jobs/{id}` | Read job status and retry details |
+| POST | `/generation-jobs/{id}/retry` | Safely retry a failed job through n8n |
+| POST | `/generate`, `/notes/generate` | Compatibility job-creation endpoints; these never generate directly |
+| POST | `/internal/generation-jobs/{id}/run` | Authenticated n8n callback for the existing agent pipeline |
+| POST | `/internal/generation-drafts/{id}/finalize` | Authenticated, idempotent n8n callback for an approved version |
+| GET/POST | `/auth/*` | Teacher session, login, logout, and CSRF token |
+| GET | `/teacher/review-queue` | Authenticated teacher review queue |
+| GET | `/teacher/drafts/{id}` | Read one draft, citations, review results, and history |
+| POST | `/teacher/drafts/{id}/decision` | Approve, reject, or request changes |
+| POST | `/teacher/drafts/{id}/retry-finalization` | Retry persistence for an approved draft |
 | GET | `/notes` | List saved study notes |
 | GET | `/notes/{id}` | Open saved study notes with source citations |
 | DELETE | `/notes/{id}` | Delete saved study notes |
@@ -348,7 +362,7 @@ Four question types, each with a distinct chunk sampling strategy:
 
 The `mix` parameter (e.g. `{"single_chunk": 0.4, "multi_chunk": 0.3, "document_wide": 0.2, "multi_select": 0.1}`) is validated server-side (must sum to 1.0). Questions are generated sequentially via `run_in_executor` (each LLM call runs in a thread pool but is awaited individually). A noise filter removes chunks that are mostly navigation text, figure captions, citations, or numeric-heavy content before sampling.
 
-**Source attachment at generation time:** The retrieved source chunks are stored directly on the `questions` row (`source_chunk_ids`). This is an explicit architectural decision — grading reads source chunks from SQLite rather than re-querying ChromaDB. This eliminates source drift (where a second retrieval pass might return different chunks than the one the question was generated from) and removes a network hop.
+**Source attachment at generation time:** The retrieved source chunks are carried on the private draft and, after approval, stored directly on the `questions` row (`source_chunk_ids`). Grading reads those persisted sources rather than re-querying ChromaDB, avoiding source drift and an extra retrieval hop.
 
 **Grading** (`backend/src/grade.py`):
 
@@ -647,4 +661,41 @@ From `frontend`, copy `.env.example` to `.env`, install packages with `npm insta
 
 Set `A2A_REVIEWER_API_KEY` to the same non-empty value for both processes to protect card discovery and A2A requests with `X-API-Key`. Leave it blank for local development. For separate containers or hosts, set `A2A_REVIEWER_URL` to the reviewer address reachable by the main API and `A2A_REVIEWER_PUBLIC_URL` to the URL advertised in its Agent Card. The Docker image starts the reviewer on port 9999 alongside the main API on port 7860.
 
-This phase does not add n8n orchestration or teacher approval. Generated notes and reviewed quizzes are saved by the application, but they are not teacher-approved or finalized.
+## n8n Generation and Teacher Approval
+
+New notes and quiz requests create a durable `generation_jobs` record and call the configured n8n generation webhook. The request sent to n8n contains only the job ID. n8n calls the authenticated backend run endpoint; prompts, RAG retrieval, Content Analyst/Quiz Creator logic, and A2A Accuracy Reviewer calls stay in FastAPI. The backend stores successful results as versioned JSON in `generation_drafts`; n8n never reads course files or writes to SQLite. The browser polls job status and can safely retry failed jobs using the same job ID. Repeated webhook delivery is guarded by an atomic queued-to-running claim and attempt fencing.
+
+Drafts are not returned by student-facing notes or quiz endpoints. The single configured teacher account uses an Argon2 password hash, signed HTTP-only session cookie, and CSRF token for state-changing review requests. There is no public registration or client-side role flag. The teacher queue displays notes, question-level reviewer verdicts and source links, rejected questions, and revision/audit history. Approval is blocked for stale versions, rejected questions, unsupported or unreviewed quiz questions, and missing reviewer evidence. Requesting changes creates a new draft version and reruns generation and review. A previous version's approval cannot be reused.
+
+Approval moves the exact current version to finalization and triggers the protected n8n finalization webhook. n8n calls the backend finalizer with only the draft ID and version. The backend rechecks teacher-approved state and reviewer results, writes final notes/quizzes inside one SQLite transaction, and records a unique finalized-output row. Duplicate callbacks return the original artifact IDs. Failed dispatch or persistence leaves the draft approved and retryable; it is not exposed as finalized. Audit events include teacher identity, action, time, version, and comment.
+
+### Setup
+
+1. Copy `backend/.env.example` to `backend/.env`. Configure the existing LLM and embedding settings, `N8N_GENERATION_WEBHOOK_URL`, `N8N_FINALIZATION_WEBHOOK_URL`, `N8N_WEBHOOK_TOKEN`, and `STUDYFORGE_SERVICE_TOKEN`. Use separate random secrets for the two tokens. Generate values with Python, for example `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Do not commit `.env`.
+2. Configure the teacher account: set `TEACHER_USERNAME`, set `TEACHER_PASSWORD_HASH` to an Argon2 hash from `python -c "from getpass import getpass; from argon2 import PasswordHasher; print(PasswordHasher().hash(getpass('Teacher password: ')))"`, and set `TEACHER_SESSION_SECRET` to a stable random secret. The application never accepts a plain-text teacher password in configuration. `ENVIRONMENT=production` requires a session secret and always marks the cookie Secure; terminate HTTPS in front of the app. Use `TEACHER_COOKIE_SECURE=true` for HTTPS development if desired.
+3. Start the backend, A2A reviewer, and frontend as described above. Install the updated backend requirements, including `argon2-cffi` and `itsdangerous`.
+4. Start n8n locally (`npx n8n`) or self-host it. For Docker, preserve `/home/node/.n8n` in a named volume and set a stable `N8N_ENCRYPTION_KEY`; n8n stores its database, workflows, credentials, and encryption key under that data directory. See [n8n Docker setup](https://docs.n8n.io/hosting/installation/docker/) and [backup and restore](https://docs.n8n.io/deploy/host-n8n/keep-n8n-running/backup-and-restore/).
+5. Import `n8n/studyforge-generation-and-finalization.json`. In n8n create two HTTP Header Auth credentials: (a) `Authorization: Bearer <N8N_WEBHOOK_TOKEN>` and assign it to both Webhook nodes; (b) `Authorization: Bearer <STUDYFORGE_SERVICE_TOKEN>` and assign it to both HTTP Request nodes. Workflow exports intentionally contain no credentials or secret values. n8n's Webhook node validates Header Auth before the workflow runs; do not activate either trigger without assigning the credential.
+6. Update each HTTP Request node's backend base URL if `http://host.docker.internal:8000` cannot reach your backend (for example, use your Compose service name on a shared network). Activate the workflow, copy the production URLs for `studyforge/generate` and `studyforge/finalize`, and set them as the two backend webhook URL variables. Restart the backend after changing environment values.
+7. Open **Teacher Review** in the app and sign in with the configured teacher credentials. Jobs created before n8n is configured remain visible as failed and can be retried after setup.
+
+The n8n webhook responds immediately and then runs the backend callback. The backend has a configurable outbound webhook timeout; the exported n8n generation callback has a 15-minute request timeout and one safe retry. The backend uses a one-hour generation lease by default to recover interrupted runs; tune `GENERATION_LEASE_SECONDS` above the expected maximum generation duration. Finalization callback retries are idempotent.
+
+### States and migration
+
+- Jobs: `queued` → `running` → `awaiting_teacher_review`; errors become `failed` and can be retried. Teacher decisions move them through `changes_requested`, `rejected`, `finalizing`, and `finalized` as appropriate.
+- Draft versions: `awaiting_teacher_review`, `changes_requested`, `rejected`, `approved`, `finalizing`, `finalized`. Every regeneration creates a new immutable version and new reviewer results.
+- `init_db()` creates the job, draft, audit-event, and finalized-output tables and adds a missing draft error column idempotently. Existing documents, uploads, chunks, study chats, quizzes, notes, and attempts are preserved. Existing records are not assigned teacher identities or marked teacher-approved by migration; only new versions created through the job flow use this approval gate.
+- Finalized output is saved into the existing `study_notes` and quiz tables so existing student views and grading continue to work. Draft JSON remains in separate tables and is only available through teacher-authenticated routes.
+
+### Troubleshooting
+
+- **Job fails immediately:** confirm both webhook URLs and `N8N_WEBHOOK_TOKEN`; the backend deliberately does not fall back to direct generation.
+- **n8n returns 401:** check the Header Auth credential on each Webhook trigger and the bearer credential on each HTTP Request node. Keep the n8n webhook token and backend service token separate.
+- **n8n cannot reach FastAPI:** change the HTTP Request node's backend URL to an address reachable from the n8n process/container; `localhost` inside a container points to that container.
+- **Generation shows failed after a timeout:** retry the same job from its status page. Duplicate deliveries and attempt fencing prevent stale workers from saving a second draft.
+- **Approval is blocked:** inspect rejected items and sources, then request changes. A fresh version must pass reviewer checks before approval.
+- **Finalization did not complete:** keep the approved draft open and use **Retry finalization through n8n**. Do not manually write to SQLite or change draft status.
+- **Teacher login is unavailable:** configure the username, Argon2 password hash, and stable session secret, then restart FastAPI. In production, serve the app over HTTPS so the Secure session cookie is sent.
+
+The workflow uses n8n Webhook and HTTP Request nodes with credentials configured in n8n rather than embedded secrets. See the [Webhook node docs](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.webhook/) and [HTTP Request node docs](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.httprequest/).

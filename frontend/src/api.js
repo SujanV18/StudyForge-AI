@@ -5,7 +5,15 @@ const BASE_URL = import.meta.env.VITE_API_URL ?? ""
 const client = axios.create({
   baseURL: BASE_URL,
   timeout: 600000,
+  withCredentials: true,
 })
+
+let csrfToken = null
+
+async function teacherPost(url, data = {}) {
+  if (!csrfToken) csrfToken = (await client.get("/auth/csrf")).data.csrf_token
+  return client.post(url, data, { headers: { "X-CSRF-Token": csrfToken } })
+}
 
 // Multi-file upload — sends all files in one FormData request
 export async function uploadDocuments(files) {
@@ -25,17 +33,67 @@ export async function uploadDocument(file) {
   return data.results[0]
 }
 
-export async function generateQuiz(documentIds, nQuestions, mix) {
-  const response = await client.post("/generate", {
+export async function generateQuiz(documentIds, nQuestions, mix, idempotencyKey) {
+  const response = await client.post("/generation-jobs", {
     document_ids: documentIds,
+    output_types: ["quiz"],
     n_questions: nQuestions,
     mix,
-  })
+  }, { headers: { "Idempotency-Key": idempotencyKey || crypto.randomUUID() } })
   return response.data
 }
 
-export async function generateStudyNotes(documentIds) {
-  return (await client.post("/notes/generate", { document_ids: documentIds })).data
+export async function generateStudyNotes(documentIds, idempotencyKey) {
+  return (await client.post("/generation-jobs", {
+    document_ids: documentIds,
+    output_types: ["notes"],
+  }, { headers: { "Idempotency-Key": idempotencyKey || crypto.randomUUID() } })).data
+}
+
+export async function getGenerationJob(jobId) {
+  return (await client.get(`/generation-jobs/${jobId}`)).data
+}
+
+export async function listGenerationJobs() {
+  return (await client.get("/generation-jobs")).data
+}
+
+export async function retryGenerationJob(jobId) {
+  return (await client.post(`/generation-jobs/${jobId}/retry`)).data
+}
+
+export async function getTeacherSession() {
+  const session = (await client.get("/auth/me")).data
+  if (!session.authenticated) csrfToken = null
+  return session
+}
+
+export async function loginTeacher(username, password) {
+  const result = (await teacherPost("/auth/login", { username, password })).data
+  csrfToken = result.csrf_token
+  return result
+}
+
+export async function logoutTeacher() {
+  const result = (await teacherPost("/auth/logout")).data
+  csrfToken = null
+  return result
+}
+
+export async function getTeacherQueue() {
+  return (await client.get("/teacher/review-queue")).data
+}
+
+export async function getTeacherDraft(draftId) {
+  return (await client.get(`/teacher/drafts/${draftId}`)).data
+}
+
+export async function submitTeacherDecision(draftId, action, version, comment) {
+  return (await teacherPost(`/teacher/drafts/${draftId}/decision`, { action, version, comment })).data
+}
+
+export async function retryTeacherFinalization(draftId) {
+  return (await teacherPost(`/teacher/drafts/${draftId}/retry-finalization`)).data
 }
 
 export async function listStudyNotes() {

@@ -2,16 +2,18 @@ import shutil
 import os
 import json
 import asyncio
+import secrets
+import logging
 import uuid as _uuid
 from typing import List
 from pathlib import Path
 from datetime import datetime, timezone
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Header, Request
 from fastapi.responses import StreamingResponse, FileResponse
 from starlette.background import BackgroundTask
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 from contextlib import asynccontextmanager
 
 from database import (
@@ -27,9 +29,18 @@ from database import (
 from src.ingest import ingest, retrieve_chunks, reset_chroma
 from src.llm_client import chat_stream, generate_hypothetical_answer
 from src.query_utils import decompose_query
-from src.generate import generate
 from src.grade import grade
-from src.notes import save_generated_notes
+from config import get_settings
+from src.security import csrf_token_for, require_csrf, require_service_token, require_teacher, verify_teacher_password
+from src.orchestration import (
+    create_job, dispatch_generation, finalize_approved_draft, generation_job_status,
+    process_generation_job, record_finalization_failure, record_teacher_decision,
+    recent_generation_jobs, retry_finalization, retry_job, teacher_draft, teacher_queue,
+)
+from starlette.middleware.sessions import SessionMiddleware
+
+settings = get_settings()
+logger = logging.getLogger(__name__)
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
@@ -55,6 +66,20 @@ async def lifespan(app: FastAPI):
     print("Study Material and Quiz Generator backend shutting down...")
 
 app = FastAPI(title="Study Material and Quiz Generator", lifespan=lifespan)
+if os.getenv("ENVIRONMENT") == "production" and not settings.teacher_session_secret:
+    raise RuntimeError("TEACHER_SESSION_SECRET must be configured in production")
+for secret_name in ("teacher_session_secret", "n8n_webhook_token", "studyforge_service_token"):
+    secret_value = getattr(settings, secret_name)
+    if secret_value and len(secret_value) < 32:
+        raise RuntimeError(f"{secret_name.upper()} must contain at least 32 characters")
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=settings.teacher_session_secret or secrets.token_urlsafe(32),
+    session_cookie="studyforge_teacher_session",
+    max_age=settings.teacher_session_hours * 60 * 60,
+    same_site="lax",
+    https_only=settings.teacher_cookie_secure or os.getenv("ENVIRONMENT") == "production",
+)
 
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
@@ -98,6 +123,15 @@ class GenerateRequest(BaseModel):
             raise ValueError("document_ids must contain at least one document ID")
         return v
 
+    @field_validator("n_questions")
+    @classmethod
+    def must_be_positive(cls, value):
+        if value < 1:
+            raise ValueError("n_questions must be at least 1")
+        if value > settings.max_questions:
+            raise ValueError(f"n_questions cannot exceed {settings.max_questions}")
+        return value
+
 
 class StudyNotesRequest(BaseModel):
     document_ids: list[str]
@@ -111,12 +145,60 @@ class StudyNotesRequest(BaseModel):
             raise ValueError("Duplicate document IDs are not allowed")
         return value
 
-    @field_validator("n_questions")
+
+
+class GenerationJobRequest(BaseModel):
+    document_ids: list[str]
+    output_types: list[str]
+    n_questions: int | None = None
+    mix: MixModel | None = None
+
+    @field_validator("document_ids")
     @classmethod
-    def must_be_positive(cls, v):
-        if v < 1:
-            raise ValueError("n_questions must be at least 1")
-        return v
+    def validate_documents(cls, value):
+        if not value or any(not item.strip() for item in value):
+            raise ValueError("Select at least one uploaded course document")
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate document IDs are not allowed")
+        return value
+
+    @field_validator("output_types")
+    @classmethod
+    def validate_output_types(cls, value):
+        if not value or len(set(value)) != len(value) or not set(value).issubset({"notes", "quiz"}):
+            raise ValueError("Select one or more unique output types: notes, quiz")
+        return value
+
+    @model_validator(mode="after")
+    def validate_quiz_options(self):
+        if "quiz" in self.output_types:
+            if self.n_questions is None or self.n_questions < 1 or self.n_questions > settings.max_questions:
+                raise ValueError(f"Quiz requests require n_questions from 1 to {settings.max_questions}")
+            if self.mix is None or abs(sum(self.mix.model_dump().values()) - 1.0) > 0.01:
+                raise ValueError("Quiz requests require a question mix that sums to 1.0")
+        return self
+
+
+class TeacherLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class TeacherDecisionRequest(BaseModel):
+    action: str
+    version: int
+    comment: str = ""
+
+    @field_validator("action")
+    @classmethod
+    def validate_action(cls, value):
+        if value not in {"approve", "reject", "request_changes"}:
+            raise ValueError("Action must be approve, reject, or request_changes")
+        return value
+
+
+class FinalizeDraftRequest(BaseModel):
+    draft_version: int
 
 
 class RenameQuizRequest(BaseModel):
@@ -198,46 +280,147 @@ async def upload(files: List[UploadFile] = File(...)):
     return {"results": results_list}
 
 
-@app.post("/generate")
-async def generate_quiz(request: GenerateRequest):
-    mix = request.mix.model_dump()
-    total = sum(mix.values())
-    if abs(total - 1.0) > 0.01:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Mix values must sum to 1.0. Got {total:.3f}.",
-        )
-
-    try:
-        test_set_id, questions, rejected_questions = await generate(
-            document_ids=request.document_ids,
-            n_questions=request.n_questions,
-            mix=mix,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(
-            status_code=503,
-            detail="Quiz generation stopped because a question could not be reviewed. Check the Accuracy Reviewer service and try again.",
-        )
-
-    return {
-        "test_set_id": test_set_id,
-        "questions": questions,
-        "rejected_questions": rejected_questions,
-        "review_status": "completed",
+async def _create_generation_job(request: GenerationJobRequest, idempotency_key: str | None = None):
+    data = request.model_dump()
+    if data.get("mix") is not None:
+        data["mix"] = request.mix.model_dump()
+    job_request = {
+        "output_types": data["output_types"],
+        "n_questions": data.get("n_questions"),
+        "mix": data.get("mix"),
     }
-
-
-@app.post("/notes/generate")
-async def generate_study_notes(request: StudyNotesRequest):
     try:
-        return await save_generated_notes(request.document_ids)
+        job, created = await create_job(request.document_ids, job_request, idempotency_key)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {**job, "created": created}
+
+
+@app.post("/generation-jobs", status_code=202)
+async def create_generation_job_route(request: GenerationJobRequest, idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+    return await _create_generation_job(request, idempotency_key)
+
+
+@app.get("/generation-jobs/{job_id}")
+async def get_generation_job_route(job_id: str):
+    job = await generation_job_status(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Generation job not found")
+    return job
+
+
+@app.get("/generation-jobs")
+async def list_generation_jobs_route():
+    return {"jobs": await recent_generation_jobs()}
+
+
+@app.post("/generation-jobs/{job_id}/retry", status_code=202)
+async def retry_generation_job_route(job_id: str):
+    try:
+        return await retry_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/generate", status_code=202)
+async def generate_quiz(request: GenerateRequest, idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+    # Compatibility endpoint: creation still enters n8n and never generates directly.
+    return await _create_generation_job(
+        GenerationJobRequest(document_ids=request.document_ids, output_types=["quiz"], n_questions=request.n_questions, mix=request.mix),
+        idempotency_key,
+    )
+
+
+@app.post("/notes/generate", status_code=202)
+async def generate_study_notes(request: StudyNotesRequest, idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
+    return await _create_generation_job(
+        GenerationJobRequest(document_ids=request.document_ids, output_types=["notes"]),
+        idempotency_key,
+    )
+
+
+@app.post("/internal/generation-jobs/{job_id}/run")
+async def run_generation_job_route(job_id: str, _service=Depends(require_service_token)):
+    try:
+        return await process_generation_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail="Study notes could not be generated. Please retry.") from exc
+        raise HTTPException(status_code=500, detail="Generation failed. The job can be retried safely.") from exc
+
+
+@app.post("/internal/generation-drafts/{draft_id}/finalize")
+async def finalize_generation_draft_route(draft_id: str, request: FinalizeDraftRequest, _service=Depends(require_service_token)):
+    try:
+        return await finalize_approved_draft(draft_id, request.draft_version)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Finalization failed for draft %s", draft_id)
+        await record_finalization_failure(draft_id, "Finalization could not persist the approved draft. Retry from teacher review.")
+        raise HTTPException(status_code=500, detail="Finalization failed. The approved draft remains retryable.") from exc
+
+
+@app.get("/auth/csrf")
+async def get_csrf_token(request: Request):
+    return {"csrf_token": csrf_token_for(request)}
+
+
+@app.get("/auth/me")
+async def teacher_session(request: Request):
+    teacher = request.session.get("teacher_username")
+    return {"authenticated": bool(teacher and teacher == settings.teacher_username), "username": teacher if teacher == settings.teacher_username else None}
+
+
+@app.post("/auth/login")
+async def teacher_login(request: Request, body: TeacherLoginRequest, _csrf=Depends(require_csrf)):
+    if not verify_teacher_password(body.username, body.password):
+        raise HTTPException(status_code=401, detail="Invalid teacher username or password")
+    request.session.clear()
+    request.session["teacher_username"] = settings.teacher_username
+    token = csrf_token_for(request)
+    return {"authenticated": True, "username": settings.teacher_username, "csrf_token": token}
+
+
+@app.post("/auth/logout")
+async def teacher_logout(request: Request, _teacher=Depends(require_teacher), _csrf=Depends(require_csrf)):
+    request.session.clear()
+    return {"authenticated": False}
+
+
+@app.get("/teacher/review-queue")
+async def teacher_review_queue_route(_teacher=Depends(require_teacher)):
+    return {"drafts": await teacher_queue()}
+
+
+@app.get("/teacher/drafts/{draft_id}")
+async def teacher_draft_route(draft_id: str, _teacher=Depends(require_teacher)):
+    draft = await teacher_draft(draft_id)
+    if not draft:
+        raise HTTPException(status_code=404, detail="Draft not found")
+    return draft
+
+
+@app.post("/teacher/drafts/{draft_id}/decision")
+async def teacher_draft_decision_route(draft_id: str, body: TeacherDecisionRequest, teacher=Depends(require_teacher), _csrf=Depends(require_csrf)):
+    try:
+        return await record_teacher_decision(draft_id, teacher, body.action, body.comment, body.version)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/teacher/drafts/{draft_id}/retry-finalization")
+async def teacher_retry_finalization_route(draft_id: str, teacher=Depends(require_teacher), _csrf=Depends(require_csrf)):
+    try:
+        return await retry_finalization(draft_id, teacher)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @app.get("/notes")

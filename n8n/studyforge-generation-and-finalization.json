@@ -1,0 +1,125 @@
+{
+  "name": "StudyForge AI - Generation and Finalization",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "studyforge/generate",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "662dbad7-b594-4bc1-a7f1-9db2e9340d1a",
+      "name": "Generation Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [240, 220],
+      "webhookId": "studyforge-generation"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://host.docker.internal:8000/internal/generation-jobs/{{$json.body.job_id}}/run",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": { "timeout": 900000 }
+      },
+      "id": "ae115d34-cd29-41c9-9bb4-0248a9f12aed",
+      "name": "Run generation in backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [500, 220],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            { "id": "78bfb4b0-b5a2-4774-9f50-8bd1279fc050", "leftValue": "={{$json.status}}", "rightValue": "failed", "operator": { "type": "string", "operation": "equals" } }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "53e9b823-8450-4a02-b7f8-245ad9bef703",
+      "name": "Generation failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [760, 220]
+    },
+    {
+      "parameters": { "errorMessage": "StudyForge generation failed. The backend job is marked failed and can be retried from the app." },
+      "id": "4437b8dc-232f-49d4-9107-264d21a7a175",
+      "name": "Record failed execution",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [1020, 100]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "studyforge/finalize",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "a45bbac7-4c3c-48f0-988c-9b89d866e0b7",
+      "name": "Finalization Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [240, 520],
+      "webhookId": "studyforge-finalization"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://host.docker.internal:8000/internal/generation-drafts/{{$json.body.draft_id}}/finalize",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ { draft_version: $json.body.draft_version } }}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "8cce5eba-193e-4d4b-b011-26e9eafc9ae6",
+      "name": "Persist approved output",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [500, 520],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": { "errorMessage": "StudyForge finalization failed. The approved draft remains retryable from teacher review." },
+      "id": "72b46c8b-99e0-4e27-ab06-6b10706698a5",
+      "name": "Record finalization failure",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [760, 660]
+    }
+  ],
+  "connections": {
+    "Generation Webhook": { "main": [[{ "node": "Run generation in backend", "type": "main", "index": 0 }]] },
+    "Run generation in backend": {
+      "main": [[{ "node": "Generation failed?", "type": "main", "index": 0 }], [{ "node": "Record failed execution", "type": "main", "index": 0 }]]
+    },
+    "Generation failed?": { "main": [[{ "node": "Record failed execution", "type": "main", "index": 0 }], []] },
+    "Finalization Webhook": { "main": [[{ "node": "Persist approved output", "type": "main", "index": 0 }]] },
+    "Persist approved output": { "main": [[], [{ "node": "Record finalization failure", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none"
+  },
+  "versionId": "4a9588bb-0582-47d2-97f6-5200f3a39be8",
+  "meta": { "templateCredsSetupCompleted": false }
+}
