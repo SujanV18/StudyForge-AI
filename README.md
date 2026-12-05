@@ -1,47 +1,42 @@
-# Study Material and Quiz Generator
+<h1 align="center">📚 StudyForge AI</h1>
 
-> Upload your lecture slides or notes. Generate graded quizzes. Study interactively with an AI tutor that cites the exact lines it's drawing from — with the PDF highlighted in front of you.
+<p align="center"><strong>Turn course material into a smarter way to study.</strong><br />Upload course documents, create source-grounded notes and quizzes, and learn with an AI tutor that cites its sources. Teacher review keeps generated content private until approval.</p>
 
-**Live demo:** [aa-hugger-cramrag.hf.space](https://aa-hugger-cramrag.hf.space)
+<p align="center">
+  <a href="https://aa-hugger-cramrag.hf.space"><img src="https://img.shields.io/badge/Live%20Demo-Try%20StudyForge-5B5BD6?style=for-the-badge&logo=huggingface&logoColor=white" alt="Try the live StudyForge demo" /></a>
+  <a href="https://github.com/SujanV18/StudyForge-AI"><img src="https://img.shields.io/badge/GitHub-StudyForge--AI-181717?style=for-the-badge&logo=github" alt="StudyForge AI on GitHub" /></a>
+</p>
 
----
-
-## Table of Contents
-
-1. [Overview](#overview)
-2. [Key Features](#key-features)
-3. [Tech Stack](#tech-stack)
-4. [Architecture](#architecture)
-   - [System Overview](#system-overview)
-   - [Backend](#backend)
-   - [Database Schema](#database-schema)
-   - [Frontend](#frontend)
-5. [Retrieval Pipeline](#retrieval-pipeline)
-   - [Ingestion](#ingestion)
-   - [Query Processing](#query-processing)
-   - [Retrieval & Reranking](#retrieval--reranking)
-6. [Quiz Generation & Grading](#quiz-generation--grading)
-7. [Study Mode](#study-mode)
-8. [Deployment](#deployment)
-9. [Retrieval Pipeline Evaluation](#retrieval-pipeline-evaluation)
-10. [RAGAS End-to-End Evaluation](#ragas-end-to-end-evaluation)
-11. [Design Decisions](#design-decisions)
-12. [Known Limitations](#known-limitations)
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-FastAPI-3776AB?style=flat&logo=python&logoColor=white" alt="Python and FastAPI" />
+  <img src="https://img.shields.io/badge/React-Vite-61DAFB?style=flat&logo=react&logoColor=black" alt="React and Vite" />
+  <img src="https://img.shields.io/badge/RAG-Cited%20Answers-6B8E23?style=flat" alt="Retrieval augmented generation with citations" />
+</p>
 
 ---
 
-## Overview
+## 🧭 Contents
 
-Study Material and Quiz Generator is a full-stack RAG application. It takes PDF documents as input, chunks and embeds them into a vector store, and exposes two usage modes:
+| Start here | Explore | Build and run |
+|---|---|---|
+| [Overview](#overview) · [Features](#key-features) · [Tech stack](#tech-stack) | [Architecture](#architecture) · [Retrieval](#retrieval-pipeline) · [Quizzes](#quiz-generation--grading) · [Study mode](#study-mode) | [Deployment](#deployment) · [Local setup](#local-setup-for-notes-and-a2a-review) · [n8n and teacher review](#n8n-generation-and-teacher-approval) |
+| [Agent roles and A2A](#study-notes-agent-roles-and-a2a-reviewer) · [Design decisions](#design-decisions) · [Limitations](#known-limitations) | [Retrieval evaluation](#retrieval-pipeline-evaluation) · [RAGAS evaluation](#ragas-end-to-end-evaluation) | [States and migration](#states-and-migration) · [Troubleshooting](#troubleshooting) |
 
-- **Quiz mode** — generate a configurable mix of MCQ types grounded in the document, take the quiz, receive graded results with per-question explanations and source citations
-- **Study mode** — a split-pane interface with a live PDF viewer on the left and a streaming AI tutor on the right, with citation pills that scroll-to-page and highlight the exact source text
+---
+
+## ✨ Overview
+
+StudyForge AI is a full-stack retrieval-augmented generation (RAG) application. It takes PDF and text documents, indexes their content, and brings notes, quizzes, and interactive study into one workspace.
+
+- **Quiz mode** — create configurable, document-grounded quizzes, take them, and review graded results with explanations and source citations.
+- **Study mode** — use a split-pane PDF reader and streaming AI tutor; citations jump to the page and highlight the supporting passage.
+- **Teacher review** — inspect generated notes and quiz questions, reviewer findings, and citations before approving content for students.
 
 The project was built with deliberate engineering rigour: retrieval was evaluated systematically with custom tooling, chunking parameters were tuned via failure analysis rather than guesswork, and the full eval arc (baseline → failure diagnosis → parameter tuning → final benchmark) is documented and reproducible.
 
 ---
 
-## Key Features
+## 🚀 Key Features
 
 **Document management**
 - Upload PDFs or plain text files
@@ -79,7 +74,7 @@ The project was built with deliberate engineering rigour: retrieval was evaluate
 
 ---
 
-## Tech Stack
+## 🧰 Tech Stack
 
 | Layer | Local | Production |
 |---|---|---|
@@ -96,29 +91,31 @@ The project was built with deliberate engineering rigour: retrieval was evaluate
 
 ---
 
-## Architecture
+## 🏗️ Architecture
 
 ### System Overview
 
+```text
+┌─────────────────┐       ┌───────────────────────────────────────────────┐
+│  React frontend │──────▶│ FastAPI                                       │
+│  upload / study │       │ ingestion · RAG · agents · teacher review     │
+└─────────────────┘       └──────────────┬────────────────────────────────┘
+                                          │
+                   ┌──────────────────────┴──────────────────────┐
+                   ▼                                             ▼
+          ┌──────────────────┐                         ┌──────────────────┐
+          │ SQLite           │                         │ ChromaDB         │
+          │ jobs · drafts ·  │                         │ embeddings ·    │
+          │ audit · outputs  │                         │ PDF citations   │
+          └──────────────────┘                         └──────────────────┘
+                   ▲
+                   │ authenticated callbacks
+          ┌────────┴─────────┐
+          │ n8n orchestration│────▶ generation and finalization
+          └──────────────────┘
 ```
-User Browser
-     │
-     ▼
-FastAPI (port 7860)
-     ├── /static/*          → React SPA (built at Docker build time)
-     ├── /upload            → Ingest pipeline
-     ├── /generation-jobs   → Durable jobs and status
-     ├── /internal/*        → Authenticated n8n callbacks
-     ├── /teacher/*         → Teacher-only draft review
-     ├── /grade             → Quiz grading
-     ├── /study/chats/*     → Study session management (SSE streaming)
-     └── /documents/*       → Document + test set queries
-          │
-          ├── SQLite (quiz.db)       ← metadata, jobs, drafts, audit, finalized content
-          └── ChromaDB (/data/chroma) ← embeddings + bbox metadata
 
-n8n (port 5678) ── authenticated webhooks ──► backend job and finalization endpoints
-```
+**Generation path:** request → durable job → n8n → backend RAG and agent pipeline → private draft → teacher decision → n8n finalization → student-facing output.
 
 In production, FastAPI serves the compiled React build directly — there is no separate frontend server. All API calls from the browser use relative paths (no CORS required). Persistent data (SQLite + ChromaDB + uploaded PDFs) lives at `/data`, mounted as a HuggingFace storage bucket.
 
@@ -264,7 +261,16 @@ study_messages
   created_at   TEXT
 ```
 
-The `source_chunk_ids` on `questions` and `alias_map` on `study_messages` are the two key architectural choices that eliminate second-pass retrieval at grading and citation-hydration time respectively.
+**Generation and approval tables:**
+
+| Table | Purpose |
+|---|---|
+| `generation_jobs` | Durable request, selected documents, state, attempts, and error details |
+| `generation_drafts` | Versioned notes and quiz output kept private pending teacher review |
+| `draft_events` | Teacher decisions and system events with actor, version, timestamp, and comment |
+| `finalized_outputs` | Unique record of successfully published artifacts for idempotent finalization |
+
+The `source_chunk_ids` on `questions` and `alias_map` on `study_messages` eliminate second-pass retrieval at grading and citation-hydration time. Drafts use their own versioned records and are only published to student-facing tables after approval.
 
 ---
 
@@ -272,16 +278,19 @@ The `source_chunk_ids` on `questions` and `alias_map` on `study_messages` are th
 
 React + Vite, single-page application.
 
-**Component tree:**
+**Main screens and components:**
 
 ```
-App.jsx                     ← stage machine (LIBRARY | UPLOAD | CONFIG | QUIZ | RESULTS | TEST_SET | STUDY | STUDY_HISTORY)
+App.jsx                     ← app navigation and screen state
   ├── Header.jsx             ← top navigation bar
   ├── Library.jsx            ← document grid + quiz list; entry point
   │     ├── BookShelf.jsx    ← visual bookshelf document selector with hover/select states
   │     └── QuizList.jsx     ← list of saved quizzes with rename/delete
   ├── UploadPanel.jsx        ← drag-and-drop multi-file upload with progress stages
   ├── QuizConfig.jsx         ← question count + type mix sliders (additive display, no auto-correct)
+  ├── GenerationJobStatus.jsx ← n8n job progress, errors, and safe retry
+  ├── GenerationJobList.jsx  ← recent generation jobs
+  ├── TeacherReviewPage.jsx  ← authenticated draft review and approval
   ├── QuizPanel.jsx          ← shuffled questions, A–D keyboard shortcuts, progress bar
   ├── ResultsPanel.jsx       ← score, per-question cards with type badge + collapsible source
   ├── TestSetPage.jsx        ← two-column: metadata card + folder-tab panel (Questions / Attempt History)
@@ -291,20 +300,22 @@ App.jsx                     ← stage machine (LIBRARY | UPLOAD | CONFIG | QUIZ 
   └── LoadingIndicator.jsx   ← shimmer bar with rotating stage labels
 ```
 
-**Navigation flow:**
+**Generation and approval flow:**
 ```
-Library ──→ Upload ──→ Library
-        ──→ Config ──→ Quiz ──→ Results ──→ Library (or retake)
-        ──→ TestSetPage
-        ──→ StudyPage   (new session)
-        ──→ StudyHistory ──→ StudyPage (resumed)
+Library ──→ Configure notes or quiz ──→ Job status ──→ Private draft
+                                                   └──→ Teacher Review
+                                                         ├── Request changes ──→ New draft version
+                                                         ├── Reject
+                                                         └── Approve ──→ Finalize ──→ Student library
 ```
+
+Study sessions remain available from the library and Study History; completed quizzes open from the existing quiz list.
 
 **API client (`api.js`):** Axios instance with `VITE_API_URL` base (empty string in prod → relative paths; `http://localhost:8000` in dev). 600s timeout for long ingest operations.
 
 ---
 
-## Retrieval Pipeline
+## 🔎 Retrieval Pipeline
 
 ### Ingestion
 
@@ -347,7 +358,7 @@ Per-document retrieval with deduplication by `chunk_id` ensures multi-document q
 
 ---
 
-## Quiz Generation & Grading
+## 📝 Quiz Generation & Grading
 
 **Generation** (`backend/src/generate.py`):
 
@@ -375,7 +386,7 @@ For multi-select questions, correctness requires exact match on the set of corre
 
 ---
 
-## Study Mode
+## 📖 Study Mode
 
 Study sessions are persistent: each session has a UUID, is linked to 1–3 documents via a junction table, and all messages (user + assistant) are stored in SQLite with their alias maps. Sessions can be resumed from the Study History page; the split-pane hydrates from the database on mount.
 
@@ -401,7 +412,7 @@ Bounding boxes are extracted at ingest time per chunk using an 8-word anchor phr
 
 ---
 
-## Deployment
+## 🚢 Deployment
 
 Single Dockerfile, two-stage build:
 
@@ -435,7 +446,7 @@ Requires Ollama running locally with `qwen3:8b` and `qwen3-embedding` pulled.
 
 ---
 
-## Retrieval Pipeline Evaluation
+## 📊 Retrieval Pipeline Evaluation
 
 ### Overview
 
@@ -564,7 +575,7 @@ Decomposition showed zero lift on single-topic queries and slightly negative res
 
 ---
 
-## RAGAS End-to-End Evaluation
+## 🧪 RAGAS End-to-End Evaluation
 
 Beyond retrieval metrics, the full RAG pipeline (retrieval → LLM response) was evaluated using RAGAS-inspired metrics across 30 hand-written QA pairs spanning three subject domains (IT Ethics, Machine Learning, Databases).
 
@@ -591,7 +602,7 @@ Beyond retrieval metrics, the full RAG pipeline (retrieval → LLM response) was
 
 ---
 
-## Design Decisions
+## 💡 Design Decisions
 
 **Source attachment at generation time.** Source chunks are stored on the `questions` row at generation, not re-retrieved at grading time. This prevents source drift (a second retrieval pass could return different chunks than the ones the question was generated from) and eliminates a ChromaDB round-trip per question during grading. The alias map in study messages serves the same purpose for citation hydration.
 
@@ -607,7 +618,7 @@ Beyond retrieval metrics, the full RAG pipeline (retrieval → LLM response) was
 
 ---
 
-## Known Limitations
+## ⚠️ Known Limitations
 
 **Eval set size.** 30 single-topic queries means each query is worth 3.3pp. Results are directionally reliable but absolute numbers carry ±5–10pp uncertainty. A larger eval set (100+ queries) would tighten confidence intervals significantly.
 
@@ -627,7 +638,7 @@ Beyond retrieval metrics, the full RAG pipeline (retrieval → LLM response) was
 
 ---
 
-## Study Notes, Agent Roles, and A2A Reviewer
+## 🤖 Study Notes, Agent Roles, and A2A Reviewer
 
 `backend/src/agents.py` defines validated inputs and outputs for three distinct roles:
 
@@ -639,7 +650,7 @@ The reviewer publishes its A2A 1.0 Agent Card at `/.well-known/agent-card.json` 
 
 Study-note generation reads every SQLite chunk in groups of four, adds up to four related ChromaDB retrieval results per group, and asks the Content Analyst to cite exact chunk IDs. This keeps long documents within the model context while covering every original chunk. Notes are saved as JSON in the `study_notes` SQLite table. On startup, `init_db()` creates that table if missing and adds only the review columns if absent; existing documents, chunks, quizzes, questions, attempts, and chats are retained. Re-running startup is safe.
 
-## Local Setup for Notes and A2A Review
+## 🛠️ Local Setup for Notes and A2A Review
 
 From `backend`, create a virtual environment, install the requirements, and copy `.env.example` to `.env`. Configure the existing Ollama or Groq model settings and embeddings as needed.
 
@@ -661,7 +672,7 @@ From `frontend`, copy `.env.example` to `.env`, install packages with `npm insta
 
 Set `A2A_REVIEWER_API_KEY` to the same non-empty value for both processes to protect card discovery and A2A requests with `X-API-Key`. Leave it blank for local development. For separate containers or hosts, set `A2A_REVIEWER_URL` to the reviewer address reachable by the main API and `A2A_REVIEWER_PUBLIC_URL` to the URL advertised in its Agent Card. The Docker image starts the reviewer on port 9999 alongside the main API on port 7860.
 
-## n8n Generation and Teacher Approval
+## 🔐 n8n Generation and Teacher Approval
 
 New notes and quiz requests create a durable `generation_jobs` record and call the configured n8n generation webhook. The request sent to n8n contains only the job ID. n8n calls the authenticated backend run endpoint; prompts, RAG retrieval, Content Analyst/Quiz Creator logic, and A2A Accuracy Reviewer calls stay in FastAPI. The backend stores successful results as versioned JSON in `generation_drafts`; n8n never reads course files or writes to SQLite. The browser polls job status and can safely retry failed jobs using the same job ID. Repeated webhook delivery is guarded by an atomic queued-to-running claim and attempt fencing.
 
