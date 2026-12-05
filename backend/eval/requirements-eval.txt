@@ -1,0 +1,7 @@
+ragas>=0.2.0
+langchain-groq
+langchain-ollama
+langchain-community
+datasets
+pandas
+rapidfuzz
