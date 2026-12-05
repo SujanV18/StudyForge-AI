@@ -8,6 +8,8 @@ import ResultsPanel from "./components/ResultsPanel"
 import TestSetPage from "./components/TestSetPage"
 import StudyPage from "./components/StudyPage"
 import StudyHistory from "./components/StudyHistory"
+import StudyNotesPage from "./components/StudyNotesPage"
+import QuizReviewPanel from "./components/QuizReviewPanel"
 import Header from "./components/Header"
 import { listDocuments, listQuizzes, getTestSetQuestions, getTestSet, createStudyChat } from "./api"
 
@@ -20,6 +22,8 @@ const STAGES = {
   TEST_SET:       "test_set",
   STUDY:          "study",
   STUDY_HISTORY:  "study_history",
+  STUDY_NOTES:    "study_notes",
+  QUIZ_REVIEW:    "quiz_review",
 }
 
 export default function App() {
@@ -31,6 +35,7 @@ export default function App() {
   const [quizzesLoading, setQuizzesLoading] = useState(true)
   const [testSetId, setTestSetId] = useState(null)
   const [questions, setQuestions] = useState([])
+  const [reviewReport, setReviewReport] = useState(null)
   const [gradingResult, setGradingResult] = useState(null)
   const [testSetDetail, setTestSetDetail] = useState(null)
   const [studyError, setStudyError] = useState(null)
@@ -82,13 +87,15 @@ export default function App() {
     setTestSetId(null)
     setQuestions([])
     setGradingResult(null)
+    setReviewReport(null)
     setStage(STAGES.CONFIG)
   }
 
-  function handleQuestionsReady(tsId, qs) {
-    setTestSetId(tsId)
-    setQuestions(qs)
-    setStage(STAGES.QUIZ)
+  function handleQuestionsReady(result) {
+    setTestSetId(result.test_set_id)
+    setQuestions(result.questions || [])
+    setReviewReport(result)
+    setStage(STAGES.QUIZ_REVIEW)
   }
 
   function handleGradingComplete(result) {
@@ -103,6 +110,7 @@ export default function App() {
     setQuestions([])
     setGradingResult(null)
     setTestSetDetail(null)
+    setReviewReport(null)
     refreshDocs()
     refreshQuizzes()
   }
@@ -264,6 +272,14 @@ export default function App() {
                     Study
                   </button>
                   <button
+                    onClick={() => setStage(STAGES.STUDY_NOTES)}
+                    style={btnStyle}
+                    onMouseEnter={e => e.target.style.opacity = "0.85"}
+                    onMouseLeave={e => e.target.style.opacity = "1"}
+                  >
+                    Notes
+                  </button>
+                  <button
                     onClick={() => setStage(STAGES.UPLOAD)}
                     style={iconBtnStyle}
                     onMouseEnter={e => { e.currentTarget.style.background = "var(--ink)"; e.currentTarget.style.color = "white" }}
@@ -344,6 +360,14 @@ export default function App() {
           />
         )}
 
+        {stage === STAGES.QUIZ_REVIEW && reviewReport && (
+          <QuizReviewPanel
+            result={reviewReport}
+            onBack={() => setStage(STAGES.CONFIG)}
+            onStart={() => setStage(STAGES.QUIZ)}
+          />
+        )}
+
         {stage === STAGES.QUIZ && (
           <QuizPanel
             testSetId={testSetId}
@@ -378,6 +402,10 @@ export default function App() {
             }}
             onBack={handleBackToLibrary}
           />
+        )}
+
+        {stage === STAGES.STUDY_NOTES && (
+          <StudyNotesPage documents={documents} onBack={handleBackToLibrary} />
         )}
       </main>
 

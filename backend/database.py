@@ -74,7 +74,9 @@ async def init_db() -> None:
                 question_text   TEXT NOT NULL,
                 options         TEXT NOT NULL,
                 correct_answers TEXT NOT NULL,
-                source_chunk_ids TEXT NOT NULL
+                source_chunk_ids TEXT NOT NULL,
+                review_status TEXT NOT NULL DEFAULT 'unverified',
+                review_result TEXT
             )
         """)
 
@@ -134,6 +136,27 @@ async def init_db() -> None:
                 created_at TEXT NOT NULL
             )
         """)
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS study_notes (
+                id           TEXT PRIMARY KEY,
+                title        TEXT NOT NULL,
+                document_ids TEXT NOT NULL,
+                content      TEXT NOT NULL,
+                created_at   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL
+            )
+        """)
+
+        # Idempotent migration for databases created before question review.
+        question_columns = await (await db.execute("PRAGMA table_info(questions)")).fetchall()
+        existing_question_columns = {row[1] for row in question_columns}
+        if "review_status" not in existing_question_columns:
+            await db.execute(
+                "ALTER TABLE questions ADD COLUMN review_status TEXT NOT NULL DEFAULT 'unverified'"
+            )
+        if "review_result" not in existing_question_columns:
+            await db.execute("ALTER TABLE questions ADD COLUMN review_result TEXT")
 
         await db.commit()
 
@@ -212,8 +235,9 @@ async def insert_questions(db, test_set_id: str, questions: list[dict]) -> None:
     """
     await db.executemany(
         """INSERT INTO questions
-           (test_set_id, question_index, question_type, question_text, options, correct_answers, source_chunk_ids)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+           (test_set_id, question_index, question_type, question_text, options, correct_answers,
+            source_chunk_ids, review_status, review_result)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         [
             (
                 test_set_id,
@@ -226,6 +250,8 @@ async def insert_questions(db, test_set_id: str, questions: list[dict]) -> None:
                     else [q["correct_answer"]]          # normalise legacy single-answer
                 ),
                 json.dumps([c["chunk_id"] for c in q["source_chunks"]]),
+                q.get("review_status", "unverified"),
+                json.dumps(q["review_result"]) if q.get("review_result") is not None else None,
             )
             for q in questions
         ],
@@ -251,7 +277,10 @@ async def get_questions_for_test_set(db, test_set_id: str) -> list[dict]:
     if all_chunk_ids:
         placeholders = ",".join("?" * len(all_chunk_ids))
         chunk_cursor = await db.execute(
-            f"SELECT id as chunk_id, text FROM chunks WHERE id IN ({placeholders})",
+            f"""SELECT c.id as chunk_id, c.document_id, d.filename as document_name,
+                       c.page_number, c.text
+                FROM chunks c JOIN documents d ON d.id = c.document_id
+                WHERE c.id IN ({placeholders})""",
             all_chunk_ids,
         )
         chunks_by_id = {r["chunk_id"]: dict(r) for r in await chunk_cursor.fetchall()}
@@ -268,10 +297,57 @@ async def get_questions_for_test_set(db, test_set_id: str) -> list[dict]:
             "correct_answers": correct_answers,
             "correct_answer": correct_answers[0],  # legacy compat
             "source_chunks":  source_chunks,
+            "review_status":  row_dict.get("review_status", "unverified"),
+            "review_result":  json.loads(row_dict["review_result"]) if row_dict.get("review_result") else None,
             "db_id":          row_dict["id"],
         })
 
     return questions
+
+
+# ── Saved study notes ────────────────────────────────────────────────────────
+
+async def insert_study_note(db, note_id: str, title: str, document_ids: list[str], content: dict, now: str) -> None:
+    await db.execute(
+        "INSERT INTO study_notes (id, title, document_ids, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (note_id, title, json.dumps(document_ids), json.dumps(content), now, now),
+    )
+
+
+async def list_study_notes(db) -> list[dict]:
+    cursor = await db.execute(
+        "SELECT id, title, document_ids, created_at, updated_at FROM study_notes ORDER BY updated_at DESC"
+    )
+    rows = [dict(row) for row in await cursor.fetchall()]
+    for row in rows:
+        row["document_ids"] = json.loads(row["document_ids"])
+        row["document_names"] = []
+        for doc_id in row["document_ids"]:
+            doc = await get_document(db, doc_id)
+            row["document_names"].append(doc["filename"] if doc else "Deleted document")
+    return rows
+
+
+async def get_study_note(db, note_id: str) -> dict | None:
+    cursor = await db.execute("SELECT * FROM study_notes WHERE id = ?", (note_id,))
+    row = await cursor.fetchone()
+    if not row:
+        return None
+    note = dict(row)
+    note["document_ids"] = json.loads(note["document_ids"])
+    saved_content = json.loads(note["content"])
+    note.update(saved_content)
+    note["content"] = saved_content.get("content", {})
+    note["document_names"] = []
+    for doc_id in note["document_ids"]:
+        doc = await get_document(db, doc_id)
+        note["document_names"].append(doc["filename"] if doc else "Deleted document")
+    return note
+
+
+async def delete_study_note(db, note_id: str) -> bool:
+    cursor = await db.execute("DELETE FROM study_notes WHERE id = ?", (note_id,))
+    return cursor.rowcount > 0
 
 
 # ── Attempt helpers ───────────────────────────────────────────────────────────

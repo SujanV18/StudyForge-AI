@@ -22,12 +22,14 @@ from database import (
     list_quizzes, get_quiz, rename_quiz,
     insert_study_chat, get_study_chat, get_study_messages, insert_study_message,
     touch_study_chat, delete_study_chat, list_study_chats,
+    list_study_notes, get_study_note, delete_study_note,
 )
 from src.ingest import ingest, retrieve_chunks, reset_chroma
 from src.llm_client import chat_stream, generate_hypothetical_answer
 from src.query_utils import decompose_query
 from src.generate import generate
 from src.grade import grade
+from src.notes import save_generated_notes
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
@@ -95,6 +97,19 @@ class GenerateRequest(BaseModel):
         if not v:
             raise ValueError("document_ids must contain at least one document ID")
         return v
+
+
+class StudyNotesRequest(BaseModel):
+    document_ids: list[str]
+
+    @field_validator("document_ids")
+    @classmethod
+    def require_unique_documents(cls, value):
+        if not value or any(not doc_id.strip() for doc_id in value):
+            raise ValueError("Select at least one uploaded course document")
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate document IDs are not allowed")
+        return value
 
     @field_validator("n_questions")
     @classmethod
@@ -194,7 +209,7 @@ async def generate_quiz(request: GenerateRequest):
         )
 
     try:
-        test_set_id, questions = await generate(
+        test_set_id, questions, rejected_questions = await generate(
             document_ids=request.document_ids,
             n_questions=request.n_questions,
             mix=mix,
@@ -202,9 +217,52 @@ async def generate_quiz(request: GenerateRequest):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(
+            status_code=503,
+            detail="Quiz generation stopped because a question could not be reviewed. Check the Accuracy Reviewer service and try again.",
+        )
 
-    return {"test_set_id": test_set_id, "questions": questions}
+    return {
+        "test_set_id": test_set_id,
+        "questions": questions,
+        "rejected_questions": rejected_questions,
+        "review_status": "completed",
+    }
+
+
+@app.post("/notes/generate")
+async def generate_study_notes(request: StudyNotesRequest):
+    try:
+        return await save_generated_notes(request.document_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Study notes could not be generated. Please retry.") from exc
+
+
+@app.get("/notes")
+async def list_saved_study_notes():
+    async with get_db() as db:
+        return {"notes": await list_study_notes(db)}
+
+
+@app.get("/notes/{note_id}")
+async def get_saved_study_note(note_id: str):
+    async with get_db() as db:
+        note = await get_study_note(db, note_id)
+    if not note:
+        raise HTTPException(status_code=404, detail="Study notes not found")
+    return note
+
+
+@app.delete("/notes/{note_id}")
+async def delete_saved_study_note(note_id: str):
+    async with get_db() as db:
+        deleted = await delete_study_note(db, note_id)
+        await db.commit()
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Study notes not found")
+    return {"deleted": True}
 
 
 @app.post("/grade")
@@ -314,6 +372,9 @@ async def get_test_set_detail(test_set_id: str):
                     "question":       q["question"],
                     "options":        q["options"],
                     "correct_answers": q["correct_answers"],
+                    "review_status":  q.get("review_status", "unverified"),
+                    "review_result":  q.get("review_result"),
+                    "source_chunks":  q.get("source_chunks", []),
                 }
                 for q in questions_full
             ]

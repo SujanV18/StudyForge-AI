@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 
@@ -20,6 +21,15 @@ class Settings(BaseSettings):
 
     # ── Quiz ──────────────────────────────────────────────────────────────
     max_questions: int = 20
+    question_revision_limit: int = Field(default=2, ge=0, le=5)
+
+    # ── A2A Accuracy Reviewer ────────────────────────────────────────────
+    a2a_reviewer_url: str = "http://127.0.0.1:9999"
+    a2a_reviewer_public_url: str = "http://127.0.0.1:9999/"
+    a2a_reviewer_host: str = "127.0.0.1"
+    a2a_reviewer_port: int = 9999
+    a2a_reviewer_api_key: str = ""
+    a2a_reviewer_timeout_seconds: float = 45.0
 
     # ── Feature flags ─────────────────────────────────────────────────────
     enable_hyde: bool = False

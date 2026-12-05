@@ -63,6 +63,13 @@ The project was built with deliberate engineering rigour: retrieval was evaluate
 - Persistent study chat sessions stored in SQLite; resumable across page reloads
 - Markdown + syntax highlighting in chat responses (react-markdown, remark-gfm, react-syntax-highlighter, KaTeX for math)
 
+**StudyForge AI assignment phase 1**
+- Generate and save structured study notes from selected uploaded PDFs or text files. The Content Analyst processes every indexed chunk in bounded batches and supplements each batch with related RAG results.
+- Summary points, outline points, concepts, and definitions carry source chunk IDs. PDF citations link to the cited page.
+- Quiz generation uses the named Quiz Creator and sends every question to the separately addressable Accuracy Reviewer over A2A. Unsupported questions get up to two revisions by default; questions that still fail are rejected and excluded from saved quizzes.
+- Saved quiz questions retain source references and the Accuracy Reviewer verdict. Reviewer outages fail closed, so an unreviewed quiz is not created.
+- Phase 1 does not include n8n orchestration or teacher approval. Automated source review is not teacher approval or finalization.
+
 **Retrieval quality**
 - RRF (Reciprocal Rank Fusion) combining dense and BM25 retrieval
 - Cross-encoder reranking (ms-marco-MiniLM-L-6-v2)
@@ -123,6 +130,10 @@ Key routes:
 |---|---|---|
 | POST | `/upload` | Ingest one or more PDFs/text files; returns document IDs |
 | POST | `/generate` | Generate a quiz for given document IDs and question mix |
+| POST | `/notes/generate` | Generate and persist cited study notes for selected document IDs |
+| GET | `/notes` | List saved study notes |
+| GET | `/notes/{id}` | Open saved study notes with source citations |
+| DELETE | `/notes/{id}` | Delete saved study notes |
 | POST | `/grade` | Grade a quiz submission; persist attempt to SQLite |
 | GET | `/documents` | List all documents |
 | GET | `/documents/{id}/file` | Serve raw PDF bytes for the study-mode viewer |
@@ -599,3 +610,41 @@ Beyond retrieval metrics, the full RAG pipeline (retrieval → LLM response) was
 **Study mode limited to 3 documents.** This is a UX cap, not a technical one. ChromaDB handles arbitrary numbers of collections; the 3-document limit keeps the tab strip readable. Removable if needed.
 
 **Plain text documents have no PDF viewer.** Study mode PDF viewer only activates for PDF uploads. Text files show a placeholder. A simple text viewer would be a straightforward addition.
+
+---
+
+## Study Notes, Agent Roles, and A2A Reviewer
+
+`backend/src/agents.py` defines validated inputs and outputs for three distinct roles:
+
+- **Content Analyst** turns bounded course evidence into cited summary points, outline sections, key concepts, and definitions.
+- **Quiz Creator** creates questions and revises them using Accuracy Reviewer feedback.
+- **Accuracy Reviewer** checks each question and correct answer against the supplied evidence. Its dedicated A2A server is `backend/src/a2a_reviewer.py`.
+
+The reviewer publishes its A2A 1.0 Agent Card at `/.well-known/agent-card.json` and accepts A2A JSON-RPC requests. The main app discovers the card from `A2A_REVIEWER_URL`; the service URL, optional API key, timeout, and revision limit are environment settings. This integration follows the [A2A specification](https://a2a-protocol.org/latest/specification/agent-card/) and uses the [official Python SDK](https://github.com/a2aproject/a2a-python).
+
+Study-note generation reads every SQLite chunk in groups of four, adds up to four related ChromaDB retrieval results per group, and asks the Content Analyst to cite exact chunk IDs. This keeps long documents within the model context while covering every original chunk. Notes are saved as JSON in the `study_notes` SQLite table. On startup, `init_db()` creates that table if missing and adds only the review columns if absent; existing documents, chunks, quizzes, questions, attempts, and chats are retained. Re-running startup is safe.
+
+## Local Setup for Notes and A2A Review
+
+From `backend`, create a virtual environment, install the requirements, and copy `.env.example` to `.env`. Configure the existing Ollama or Groq model settings and embeddings as needed.
+
+Start the reviewer in one terminal:
+
+```bash
+cd backend
+uvicorn src.a2a_reviewer:app --host 127.0.0.1 --port 9999
+```
+
+Start the main API in another terminal:
+
+```bash
+cd backend
+uvicorn main:app --reload --port 8000
+```
+
+From `frontend`, copy `.env.example` to `.env`, install packages with `npm install`, and start Vite with `npm run dev`. The app calls the main API at `http://localhost:8000`. Verify the reviewer card at `http://127.0.0.1:9999/.well-known/agent-card.json`.
+
+Set `A2A_REVIEWER_API_KEY` to the same non-empty value for both processes to protect card discovery and A2A requests with `X-API-Key`. Leave it blank for local development. For separate containers or hosts, set `A2A_REVIEWER_URL` to the reviewer address reachable by the main API and `A2A_REVIEWER_PUBLIC_URL` to the URL advertised in its Agent Card. The Docker image starts the reviewer on port 9999 alongside the main API on port 7860.
+
+This phase does not add n8n orchestration or teacher approval. Generated notes and reviewed quizzes are saved by the application, but they are not teacher-approved or finalized.

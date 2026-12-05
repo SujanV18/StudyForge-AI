@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useCallback } from "react"
+import { getDocumentFileUrl } from "../api"
 
 function formatDate(iso) {
   if (!iso) return "—"
@@ -115,6 +116,21 @@ function QuestionCard({ q, index, showAnswers }) {
           }}>
             {q.question}
           </p>
+        </div>
+      </div>
+
+      <div style={{ borderTop: "1px solid var(--rule)", padding: "10px 20px", background: "var(--paper-dark)" }}>
+        <div style={{ fontFamily: "var(--mono)", fontSize: 10, color: q.review_status === "supported" ? "var(--correct)" : "var(--wrong)", textTransform: "uppercase" }}>
+          {q.review_status === "supported" ? "Passed Accuracy Reviewer source check" : "Source review not recorded"}
+        </div>
+        {q.review_result?.reason && <p style={{ fontFamily: "var(--sans)", fontSize: 12, color: "var(--ink-light)" }}>{q.review_result.reason}</p>}
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          {(q.source_chunks || []).map(source => {
+            const label = `${source.document_name} · p.${source.page_number}`
+            return /\.pdf$/i.test(source.document_name) ? (
+              <a key={source.chunk_id} href={`${getDocumentFileUrl(source.document_id)}#page=${source.page_number}`} target="_blank" rel="noreferrer" title={`Source chunk ${source.chunk_id}`} style={{ fontFamily: "var(--sans)", fontSize: 12 }}>{label}</a>
+            ) : <span key={source.chunk_id} title={`Source chunk ${source.chunk_id}`} style={{ fontFamily: "var(--sans)", fontSize: 12 }}>{label}</span>
+          })}
         </div>
       </div>
 

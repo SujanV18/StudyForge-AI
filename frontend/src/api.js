@@ -34,6 +34,22 @@ export async function generateQuiz(documentIds, nQuestions, mix) {
   return response.data
 }
 
+export async function generateStudyNotes(documentIds) {
+  return (await client.post("/notes/generate", { document_ids: documentIds })).data
+}
+
+export async function listStudyNotes() {
+  return (await client.get("/notes")).data
+}
+
+export async function getStudyNotes(noteId) {
+  return (await client.get(`/notes/${noteId}`)).data
+}
+
+export async function deleteStudyNotes(noteId) {
+  return (await client.delete(`/notes/${noteId}`)).data
+}
+
 export async function gradeQuiz(testSetId, answers) {
   const response = await client.post("/grade", {
     test_set_id: testSetId,

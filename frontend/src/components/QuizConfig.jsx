@@ -104,7 +104,7 @@ export default function QuizConfig({ allDocuments, preSelectedIds, onComplete })
         Object.entries(mix).map(([k, v]) => [k, v / nQuestions])
       )
       const result = await generateQuiz([...checkedIds], nQuestions, mixFractions)
-      onComplete(result.test_set_id, result.questions)
+      onComplete(result)
     } catch (err) {
       setError(err.response?.data?.detail || "Generation failed.")
       setLoading(false)

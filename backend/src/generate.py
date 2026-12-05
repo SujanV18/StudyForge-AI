@@ -2,7 +2,14 @@ import re
 import json
 import random
 import asyncio
-from src.llm_client import chat
+from src.agents import (
+    AccuracyReviewInput,
+    QuizCreationInput,
+    QuizCreatorAgent,
+    SourceEvidence,
+    review_question_via_a2a,
+    review_retry_limit,
+)
 from src.ingest import retrieve_chunks
 from config import get_settings
 
@@ -334,6 +341,17 @@ def _sanitise_for_frontend(questions: list[dict]) -> list[dict]:
             "question_type": q["question_type"],
             "question": q["question"],
             "options": q["options"],
+            "review_status": q.get("review_status", "unverified"),
+            "review_result": q.get("review_result"),
+            "source_chunks": [
+                {
+                    "chunk_id": chunk["chunk_id"],
+                    "document_id": chunk["document_id"],
+                    "document_name": chunk["document_name"],
+                    "page_number": chunk.get("page_number", 1),
+                }
+                for chunk in q.get("source_chunks", [])
+            ],
         }
         for q in questions
     ]
@@ -341,67 +359,101 @@ def _sanitise_for_frontend(questions: list[dict]) -> list[dict]:
 
 # ── Question generation ───────────────────────────────────────────────────────
 
-def _generate_one(
+async def _generate_one(
     question_type: str,
     source_chunks: list[dict],
     question_id: int,
+    revision_feedback: str | None = None,
 ) -> dict:
-    text = _format_chunks(source_chunks)
+    evidence = [SourceEvidence(
+        chunk_id=chunk["chunk_id"],
+        document_id=chunk["document_id"],
+        document_name=chunk["document_name"],
+        page_number=int(chunk.get("page_number") or 1),
+        text=chunk["text"],
+    ) for chunk in source_chunks]
+    draft = await QuizCreatorAgent().create_question(QuizCreationInput(
+        question_type=question_type,
+        evidence=evidence,
+        revision_feedback=revision_feedback,
+    ))
 
-    is_multi_select = question_type == "multi_select"
-
-    prompt_map = {
-        "single_chunk":  _SINGLE_PROMPT,
-        "multi_chunk":   _MULTI_PROMPT,
-        "document_wide": _DOCUMENT_PROMPT,
-        "multi_select":  _MULTI_SELECT_PROMPT,
+    data = {"question": draft.question, "options": draft.options, "correct_answers": draft.correct_answers}
+    if question_type == "multi_select":
+        data = _shuffle_options_multi_select(data)
+    else:
+        data["correct_answer"] = data["correct_answers"][0]
+        data = _shuffle_options(data)
+        data["correct_answers"] = [data["correct_answer"]]
+    cited_chunks = [chunk for chunk in source_chunks if chunk["chunk_id"] in draft.source_chunk_ids]
+    return {
+        "question_id": question_id,
+        "question_type": question_type,
+        "question": data["question"],
+        "options": data["options"],
+        "correct_answers": data["correct_answers"],
+        "correct_answer": data["correct_answers"][0],
+        "source_chunks": cited_chunks,
+        "review_status": "unverified",
+        "review_result": None,
     }
-    prompt = prompt_map[question_type].format(text=text)
 
-    for attempt in range(_MAX_RETRIES):
-        try:
-            response = chat(prompt, system=_SYSTEM_PROMPT)
 
-            if is_multi_select:
-                data = _parse_llm_response_multi_select(response)
-                data = _shuffle_options_multi_select(data)
-                return {
-                    "question_id":     question_id,
-                    "question_type":   question_type,
-                    "question":        data["question"],
-                    "options":         data["options"],
-                    "correct_answers": data["correct_answers"],    # list
-                    "correct_answer":  data["correct_answers"][0], # legacy compat
-                    "source_chunks":   source_chunks,
-                }
-            else:
-                data = _parse_llm_response(response)
-                data = _shuffle_options(data)
-                return {
-                    "question_id":     question_id,
-                    "question_type":   question_type,
-                    "question":        data["question"],
-                    "options":         data["options"],
-                    "correct_answers": [data["correct_answer"]],   # normalised
-                    "correct_answer":  data["correct_answer"],     # legacy compat
-                    "source_chunks":   source_chunks,
-                }
+async def _create_and_review_one(question_type: str, source_chunks: list[dict], question_id: int):
+    question = await _generate_one(question_type, source_chunks, question_id)
+    evidence = [SourceEvidence(
+        chunk_id=chunk["chunk_id"],
+        document_id=chunk["document_id"],
+        document_name=chunk["document_name"],
+        page_number=int(chunk.get("page_number") or 1),
+        text=chunk["text"],
+    ) for chunk in source_chunks]
+    limit = review_retry_limit()
+    last_review = None
 
-        except ValueError as e:
-            if attempt == _MAX_RETRIES - 1:
-                raise RuntimeError(
-                    f"Failed to generate {question_type} question after {_MAX_RETRIES} attempts: {e}"
-                )
-            continue
+    for revision_index in range(limit + 1):
+        last_review = await review_question_via_a2a(AccuracyReviewInput(
+            question=question["question"],
+            options=question["options"],
+            correct_answers=question["correct_answers"],
+            evidence=evidence,
+        ))
+        if last_review.verdict == "supported":
+            question["review_status"] = "supported"
+            question["review_result"] = last_review.model_dump()
+            source_by_id = {chunk["chunk_id"]: chunk for chunk in source_chunks}
+            cited_ids = list(dict.fromkeys([
+                *(chunk["chunk_id"] for chunk in question["source_chunks"]),
+                *last_review.evidence_refs,
+            ]))
+            question["source_chunks"] = [source_by_id[source_id] for source_id in cited_ids if source_id in source_by_id]
+            return question, None
+        if revision_index < limit:
+            feedback = (
+                f"{last_review.reason} Evidence references: "
+                f"{', '.join(last_review.evidence_refs) or 'none'}. Revise so every factual "
+                "claim and correct answer is directly supported by the supplied sources."
+            )
+            question = await _generate_one(question_type, source_chunks, question_id, feedback)
+
+    return None, {
+        "question_id": question_id,
+        "question_type": question_type,
+        "question": question["question"],
+        "review_status": "rejected",
+        "reason": last_review.reason if last_review else "Question did not pass source review.",
+        "revision_limit": limit,
+    }
 
 
 # ── Public entry point ────────────────────────────────────────────────────────
 
-async def generate(document_ids: list[str], n_questions: int, mix: dict) -> tuple[str, list[dict]]:
+async def generate(document_ids: list[str], n_questions: int, mix: dict) -> tuple[str | None, list[dict], list[dict]]:
     """
     Generate a quiz for the given document(s).
     Reads chunks from SQLite, writes test_set + questions to SQLite.
-    Returns (test_set_id, sanitised_questions_for_frontend).
+    Returns (test_set_id, accepted_questions, rejected_questions). Rejected questions
+    are returned for inspection and are never inserted into usable test sets.
 
     mix keys: single_chunk, multi_chunk, document_wide, multi_select (all fractions summing to 1.0)
     """
@@ -412,19 +464,21 @@ async def generate(document_ids: list[str], n_questions: int, mix: dict) -> tupl
         insert_test_set, insert_questions, get_or_create_quiz,
     )
 
-    # ── Load chunks from all documents ────────────────────────────────────────
+    # ── Load and label chunks from all documents ──────────────────────────────
     async with get_db() as db:
         all_chunks = []
-        for doc_id in document_ids:
-            doc_chunks = await get_chunks_for_document(db, doc_id)
-            all_chunks.extend(doc_chunks)
-
-        # Fetch doc names for quiz creation
         doc_names = {}
         for doc_id in document_ids:
             doc = await get_document(db, doc_id)
-            if doc:
-                doc_names[doc["id"]] = doc["filename"]
+            if not doc:
+                raise ValueError(f"Document {doc_id} was not found")
+            doc_names[doc_id] = doc["filename"]
+            doc_chunks = await get_chunks_for_document(db, doc_id)
+            all_chunks.extend({
+                **chunk,
+                "document_id": doc_id,
+                "document_name": doc["filename"],
+            } for chunk in doc_chunks)
 
     if not all_chunks:
         raise ValueError(f"No chunks found for documents {document_ids}. Were they uploaded correctly?")
@@ -436,62 +490,57 @@ async def generate(document_ids: list[str], n_questions: int, mix: dict) -> tupl
     if not chunks:
         raise ValueError("No substantial chunks found after filtering.")
 
-    # ── Create or find quiz ───────────────────────────────────────────────────
-    async with get_db() as db:
-        quiz = await get_or_create_quiz(db, document_ids, doc_names)
-        await db.commit()
-    quiz_id = quiz["id"]
-
     # ── Resolve counts ────────────────────────────────────────────────────────
     counts = _resolve_counts(n_questions, mix)
 
-    # ── Generate questions (sync LLM calls, run in executor) ──────────────────
+    # ── Generate questions and require a successful A2A source review ─────────
     questions = []
+    rejected_questions = []
+    source_by_id = {chunk["chunk_id"]: chunk for chunk in chunks}
     question_id = 1
 
-    for _ in range(counts.get("single_chunk", 0)):
-        source = _sample_single(chunks)
-        q = await asyncio.get_running_loop().run_in_executor(
-            None, _generate_one, "single_chunk", source, question_id
-        )
-        questions.append(q)
-        question_id += 1
+    for question_type in ("single_chunk", "multi_chunk", "document_wide", "multi_select"):
+        for _ in range(counts.get(question_type, 0)):
+            if question_type in {"multi_chunk", "multi_select"}:
+                sampled = await asyncio.get_running_loop().run_in_executor(
+                    None, _sample_multi, document_ids, chunks
+                )
+            elif question_type == "document_wide":
+                sampled = _sample_document_wide(chunks)
+            else:
+                sampled = _sample_single(chunks)
 
-    for _ in range(counts.get("multi_chunk", 0)):
-        source = await asyncio.get_running_loop().run_in_executor(
-            None, _sample_multi, document_ids, chunks
-        )
-        q = await asyncio.get_running_loop().run_in_executor(
-            None, _generate_one, "multi_chunk", source, question_id
-        )
-        questions.append(q)
-        question_id += 1
+            source = []
+            seen_source_ids = set()
+            for chunk in sampled:
+                chunk_id = chunk.get("chunk_id") or chunk.get("id")
+                canonical = source_by_id.get(chunk_id)
+                if canonical and chunk_id not in seen_source_ids:
+                    source.append(canonical)
+                    seen_source_ids.add(chunk_id)
+            if not source:
+                raise ValueError("Could not map generated-question evidence to uploaded sources")
 
-    for _ in range(counts.get("document_wide", 0)):
-        source = _sample_document_wide(chunks)
-        q = await asyncio.get_running_loop().run_in_executor(
-            None, _generate_one, "document_wide", source, question_id
-        )
-        questions.append(q)
-        question_id += 1
+            accepted, rejected = await _create_and_review_one(question_type, source, question_id)
+            if accepted:
+                questions.append(accepted)
+            if rejected:
+                rejected_questions.append(rejected)
+            question_id += 1
 
-    for _ in range(counts.get("multi_select", 0)):
-        source = await asyncio.get_running_loop().run_in_executor(
-            None, _sample_multi, document_ids, chunks
-        )
-        q = await asyncio.get_running_loop().run_in_executor(
-            None, _generate_one, "multi_select", source, question_id
-        )
-        questions.append(q)
-        question_id += 1
+    # ── Persist only reviewer-supported questions ────────────────────────────
+    test_set_id = None
+    if questions:
+        async with get_db() as db:
+            quiz = await get_or_create_quiz(db, document_ids, doc_names)
+            test_set_id = str(uuid.uuid4())
+            created_at = datetime.now(timezone.utc).isoformat()
+            accepted_counts = {key: 0 for key in counts}
+            for question in questions:
+                accepted_counts[question["question_type"]] += 1
+            accepted_mix = {key: value / len(questions) for key, value in accepted_counts.items()}
+            await insert_test_set(db, test_set_id, document_ids, quiz["id"], created_at, len(questions), accepted_mix)
+            await insert_questions(db, test_set_id, questions)
+            await db.commit()
 
-    # ── Persist test set + questions to DB ────────────────────────────────────
-    test_set_id = str(uuid.uuid4())
-    created_at = datetime.now(timezone.utc).isoformat()
-
-    async with get_db() as db:
-        await insert_test_set(db, test_set_id, document_ids, quiz_id, created_at, n_questions, mix)
-        await insert_questions(db, test_set_id, questions)
-        await db.commit()
-
-    return test_set_id, _sanitise_for_frontend(questions)
+    return test_set_id, _sanitise_for_frontend(questions), rejected_questions
